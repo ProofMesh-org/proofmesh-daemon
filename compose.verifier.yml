@@ -1,17 +1,25 @@
-# 唯一的 verifier 定义：服务端一键栈通过 `include:` 引用本文件，用户独立部署也用同一份。
+# 用户端 verifier 的唯一权威定义。服务端栈（compose.yml）不 include 本文件，也不交付
+# verifier 服务；需要验证算力的节点在自己的机器上用本文件起一个容器。
 #
-# 服务端用法：compose.yml 已 `include` 本文件，共享 `state` 卷——Host 的 entrypoint 会把
-# 本机 verifier 的令牌写到该卷的 `verifier.token`，本服务只读挂载。
+# 令牌从哪来：管理员在控制台（WebUI）发放一个 `verifier` 角色的令牌——数据库只保存哈希，
+# 明文只在发放时显示一次。运维把收到的令牌写成自己机器上的一个文件：0600，且属主必须是
+# 容器里跑 Worker 的那个 UID（verifier 镜像内为 1000，Worker 会拒绝属主不符或 group/world
+# 可读的令牌文件）。
 #
-# 用户独立部署：把 `compose.yml` 里的 `include:` 换成对本文件的 `include:`（或直接
-# `docker compose -f compose.verifier.yml up -d`），并用环境变量给出你自己的主机地址与
-# 令牌文件：
+#   install -d -m 0700 /etc/proofmesh
+#   ( umask 077; printf '%s\n' '<发放到的令牌>' > /etc/proofmesh/verifier.token )
+#   chown 1000:1000 /etc/proofmesh/verifier.token && chmod 0600 /etc/proofmesh/verifier.token
 #
-#   PROOFMESH_URL=https://proofmesh.example
-#   PROOFMESH_TOKEN_FILE=/etc/proofmesh/verifier.token   # 0600，内容为 Worker 设备令牌
-#   PROOFMESH_IMAGE_TIER=basic                            # 或 heavy
+# 再起容器（PROOFMESH_URL 指向你的 Host；下面默认值只在把本容器接到服务端网络时才有意义）：
 #
-# 两种用法下本文件逐字节相同，因此 sha256 一致（验收第 6 条）。
+#   PROOFMESH_URL=https://proofmesh.example \
+#   PROOFMESH_VERIFIER_IMAGE=<verifier 镜像> \
+#   PROOFMESH_VERIFIER_TOKEN_FILE=/etc/proofmesh/verifier.token \
+#   docker compose -f compose.verifier.yml up -d
+#
+# 隔离边界：本服务只挂自己那一个令牌文件（只读），不引用 Host 的 state 卷，因此拿不到
+# Host 管理令牌，也没有任何成员名册可读。令牌文件缺失时由 docker 在启动时报错；这里刻意
+# 不用 `${VAR:?}`——那类写法会让渲染阶段直接失败，与「先渲染、后落令牌」的运维顺序冲突。
 name: proofmesh
 
 services:
@@ -24,17 +32,15 @@ services:
       - "--url"
       - "${PROOFMESH_URL:-http://host:8788}"
       - "--token-file"
-      - "${PROOFMESH_TOKEN_FILE:-/state/verifier.token}"
+      - "/run/proofmesh/token"
       - "--tier"
       - "${PROOFMESH_IMAGE_TIER:-basic}"
       - "--sandbox-external"
     environment:
       PROOFMESH_IMAGE_TIER: ${PROOFMESH_IMAGE_TIER:-basic}
     volumes:
-      # 服务端：Host entrypoint 写好的 verifier.token；用户端：把 PROOFMESH_TOKEN_FILE
-      # 指向宿主机上的令牌文件并追加一个绑定挂载即可。
-      - state:/state:ro
-
-volumes:
-  # 与 compose.yml 同名，include 合并后是同一个卷。
-  state: {}
+      # 唯一挂载：运维放好的 verifier 令牌。只读，且不指向 Host 的任何卷。
+      - type: bind
+        source: ${PROOFMESH_VERIFIER_TOKEN_FILE:-./verifier.token}
+        target: /run/proofmesh/token
+        read_only: true
