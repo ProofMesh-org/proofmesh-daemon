@@ -108,9 +108,3 @@ host/entrypoint.sh     daemon-host 入口：等库 → 迁移 → 引导 → 启
 5. basic 节点只报 `L1` / `AXIOMS`；heavy 节点额外通过 `L2` 与 `CERTIFICATE` 探针；
 6. `sha256(compose.verifier.yml)` 在“服务端一键栈”与“用户独立部署”两种用法下一致；
 7. amd64 与 arm64 镜像均可拉起并通过同一套冒烟。
-
-## 本仓不包含
-
-- 引擎源码、Rust Host 与 Verifier Worker（在 `ProofMesh`）；
-- 控制台源码（在 `proofmesh-web`）；
-- 成员客户端与安装器（在 `proofmesh-client`）。
