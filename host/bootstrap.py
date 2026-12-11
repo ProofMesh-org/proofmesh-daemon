@@ -85,14 +85,34 @@ def bootstrap(state: Path) -> dict:
     return {"host": host_token, "verifier": verifier_token, "roster": roster_path}
 
 
-def first_run_notice(state: Path, base_url: str) -> int:
+def _console_base_url() -> str | None:
+    public_url = os.getenv("PROOFMESH_PUBLIC_URL") or os.getenv("PROOFMESH_ORIGIN")
+    if public_url:
+        return public_url
+
+    # Compose passes the published console port. A standalone Host uses 8788.
+    port = os.getenv("PROOFMESH_PORT") or "8788"
+    if not port.isdecimal() or int(port) == 0:
+        return None  # A port range or an ephemeral port is selected by Docker.
+    bind = (os.getenv("PROOFMESH_BIND") or "127.0.0.1").removeprefix("[").removesuffix("]")
+    host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(bind, bind)
+    if ":" in host:
+        host = f"[{host}]"
+    return f"http://{host}:{port}"
+
+
+def first_run_notice(state: Path, base_url: str | None) -> int:
     marker = state / NOTICE
     if marker.exists():
         return 0
     print("", file=sys.stderr)
     print("ProofMesh 首次启动完成。管理员接入：", file=sys.stderr)
     print(f"  1. 导入 Host 令牌：{state / HOST_TOKEN}（0600，勿贴到聊天或日志）", file=sys.stderr)
-    print(f"  2. 打开 {base_url.rstrip('/')}/admin 创建团队邀请码", file=sys.stderr)
+    if base_url is None:
+        print("  2. 在宿主机运行 docker compose port web 8080 查看发布端口，再打开控制台的 /admin 创建团队邀请码",
+              file=sys.stderr)
+    else:
+        print(f"  2. 打开 {base_url.rstrip('/')}/admin 创建团队邀请码", file=sys.stderr)
     print("  3. 本机验证节点已用独立令牌登记在 tokens.json 中", file=sys.stderr)
     print("", file=sys.stderr)
     _write_private(marker, "1\n")
@@ -104,10 +124,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--state-dir", type=Path, required=True)
     parser.add_argument("--first-run-notice", action="store_true",
                         help="print the one-time admin bootstrap notice and exit")
-    parser.add_argument("--base-url", default="http://127.0.0.1:8788")
+    parser.add_argument("--base-url", help="override the console URL in the first-run notice")
     args = parser.parse_args(argv)
     if args.first_run_notice:
-        return first_run_notice(args.state_dir, args.base_url)
+        base_url = _console_base_url() if args.base_url is None else args.base_url
+        return first_run_notice(args.state_dir, base_url)
     bootstrap(args.state_dir)
     return 0
 

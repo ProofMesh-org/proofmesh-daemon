@@ -52,6 +52,5 @@ say "==> starting pm-host"
 pm-host &
 host_pid=$!
 trap 'kill -TERM "$host_pid" 2>/dev/null || true' TERM INT
-python /opt/proofmesh/host/bootstrap.py --first-run-notice --state-dir "$state" \
-  --base-url "${PROOFMESH_PUBLIC_URL:-http://127.0.0.1:8788}" || true
+python /opt/proofmesh/host/bootstrap.py --first-run-notice --state-dir "$state" || true
 wait "$host_pid"
