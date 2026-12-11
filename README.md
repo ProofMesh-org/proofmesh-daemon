@@ -4,7 +4,7 @@ ProofMesh 的**服务端打包与部署**仓：镜像、compose 编排、entrypo
 
 ## 部署形态
 
-一套 compose 起三个服务，空机器上一条命令完成首启：
+S8 目标是一套 Compose 启动服务端和本机 verifier。当前可用的入口见[快速开始](#快速开始)。
 
 ```
             ┌───────────────────────────┐
@@ -47,19 +47,43 @@ entrypoint 幂等，不需要额外的 bootstrap 脚本或人工步骤：
 
 1. **等库**：等 `db` 通过健康检查（外接库时等连接成功）；
 2. **迁移**：套用待执行的 schema 迁移，已是当前版本则 no-op；
-3. **引导**：生成 Host 令牌与首个管理员邀请，写入受权限保护的状态目录；
+3. **引导**：生成 Host 令牌与本机 verifier 令牌，写入受权限保护的状态目录；
 4. **启动**：交给 `pm-host` 前台运行。
 
-冷启动后 60 秒内 `/api/health`（携带令牌）与 `/join` 均为 200。上下文目录受权限保护：容器内 `id -u` 为 1000、密钥文件 `0600`、状态目录 `0700`，日志不出现令牌。`down` / `up` 数据不丢；`down -v` 后重新 bootstrap 成功。
+冷启动的目标是 60 秒内 `/api/health`（携带令牌）和 `/join` 均返回 200。状态目录的权限与重启行为见[验收标准](#验收标准)。
 
 ## 快速开始
 
+### 预览控制台
+
+将控制台仓库检出到本仓旁的 `../proofmesh-web`，然后在本仓根目录构建并启动镜像。[控制台源码](https://github.com/ProofMesh-org/proofmesh-web)
+
 ```sh
-cp .env.example .env          # 设置 PROOFMESH_DOMAIN（有边缘反代时）与库密码
+docker buildx build --load --file web/Dockerfile --tag proofmesh-daemon:web-local ../proofmesh-web
+docker run --rm -p 127.0.0.1:8080:8080 proofmesh-daemon:web-local
+```
+
+在浏览器打开 `http://127.0.0.1:8080/` 即可查看控制台。要接通 API，在 `docker run` 中加上 `-e PROOFMESH_UPSTREAM=host:8788`，并将 `host:8788` 换成容器能访问的 Host 地址与端口。具备 GHCR 包读取权限的部署者也可以使用 Console image 工作流发布的 `ghcr.io/proofmesh-org/proofmesh-daemon:web-latest`。
+
+### 使用已有镜像启动完整栈
+
+以下步骤使用栈内的 PostgreSQL 16。先将 `.env.example` 复制为 `.env`，然后在本机填写镜像与数据库配置。
+
+- `POSTGRES_PASSWORD` 设置本地数据库的口令。
+- `PROOFMESH_HOST_IMAGE` 指向可运行的 `daemon-host` 镜像。
+- `PROOFMESH_VERIFIER_IMAGE` 指向与 `PROOFMESH_IMAGE_TIER` 相符的 verifier 镜像。
+- 有前置 HTTPS 反代时，用 `PROOFMESH_ORIGIN` 设置公开站点的 origin，例如 `https://proofmesh.example`。
+
+镜像就绪后，先校验 Compose 配置，再启动。
+
+```sh
+docker compose config -q
 docker compose up -d
 ```
 
-首启后入口打印首个管理员邀请链接，用它给团队开号；后续由 Host 生成邀请码。
+首次启动时，Host 日志提示管理员接入步骤和 `/state/host.token` 的位置。使用 Host 令牌进入控制台的 `/admin` 创建团队邀请码。默认控制台地址为 `http://127.0.0.1:8080/admin`，通过反代访问时使用公开站点的 `/admin`。
+
+当前 CI 检查 Compose 配置、引导脚本和控制台镜像。完整栈冷启动仍按下方标准验收。Host 容器的迁移入口由主仓议题跟进。[ProofMesh #396](https://github.com/ProofMesh-org/ProofMesh/issues/396)
 
 ## 升级与回滚
 
@@ -88,7 +112,7 @@ host/entrypoint.sh     daemon-host 入口：等库 → 迁移 → 引导 → 启
 
 ## 验收标准
 
-1. 空机器 `cp .env.example .env && docker compose up -d` → 60 秒内 `/api/health` 200（带令牌）、`/join` 200；
+1. 空机器填写 `.env` 并准备镜像后运行 `docker compose up -d` → 60 秒内 `/api/health` 200（带令牌）、`/join` 200；
 2. 容器内 `id -u`=1000、secrets `0600`、状态目录 `0700`、日志不含令牌；
 3. `down` / `up` 数据不丢；`down -v` 后重新 bootstrap 成功；
 4. verifier 段起来后，`/api/verifiers` 出现一条普通节点记录，字段与远程节点一致；
