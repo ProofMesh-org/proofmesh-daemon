@@ -1,20 +1,13 @@
-# ProofMesh server-side stack (plan S8 / DAEMON-4).
-#
-#   cp .env.example .env    # set POSTGRES_PASSWORD
-#   docker compose up -d    # db + web
-#
-# The `host` service is not here yet: the control plane moved to the Rust
-# `pm-host` binary and the only schema-migration entry point is still
-# `proofmesh db-init` from Python, so a host image cannot be finished honestly.
-# Its ready-to-fill definition lives in compose.host.yml and merges into this file
-# unchanged once that entry point lands. See README.md.
-#
-# While the host is absent, `web` proxies /api to host:8788 and returns 502; the
-# console itself (/ and its assets) works.
-#
-# External database: set PROOFMESH_DATABASE_URL and start only the services that
-# need no `db` container (`docker compose up -d web`). No overlay file is needed.
 name: proofmesh
+
+# 服务端一键栈：db + host + web，verifier 段默认开启（见 compose.verifier.yml）。
+#
+#   cp .env.example .env
+#   docker compose up -d
+#
+# 外接数据库：设置 PROOFMESH_DATABASE_URL 并让 db 走关闭的 profile，不另设 overlay 文件。
+include:
+  - compose.verifier.yml
 
 services:
   db:
@@ -32,12 +25,46 @@ services:
       timeout: 5s
       retries: 10
       start_period: 10s
+    # 外接库时整个服务不参与：`docker compose up -d web verifier` 即可。
+
+  host:
+    image: ${PROOFMESH_HOST_IMAGE:?set PROOFMESH_HOST_IMAGE to a daemon-host image tag}
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PROOFMESH_DATABASE_URL: ${PROOFMESH_DATABASE_URL:-postgresql://${POSTGRES_USER:-proofmesh}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-proofmesh}}
+      PROOFMESH_STATE_DIR: /state
+      PROOFMESH_CLIENT_ARTIFACTS_DIR: /artifacts
+      # 控制面只监听容器网络，TLS 与对外域名由 web/边缘处理。
+      PROOFMESH_RUST_BIND: 0.0.0.0:8788
+      PROOFMESH_RUST_ALLOW_PUBLIC_BIND: "1"
+      PROOFMESH_RUST_ROUTES: ${PROOFMESH_RUST_ROUTES:-health,runtime,live,tiers,notices,tasks,metrics,verifiers,mcp,planner}
+      PROOFMESH_RUST_CLIENT_ARTIFACTS: "true"
+      PROOFMESH_ORIGIN: ${PROOFMESH_ORIGIN:-}
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - state:/state
+      - artifacts:/artifacts:ro
+    healthcheck:
+      # 带 Bearer：开启凭据后 /api/health 需要鉴权；该端点不受 drain 门限影响，
+      # 因此排空中的 Host 仍然健康。
+      test:
+        - "CMD-SHELL"
+        - 'wget -q -O /dev/null --header="Authorization: Bearer $$(cat /state/host.token)" http://127.0.0.1:8788/api/health'
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
 
   web:
     image: ${PROOFMESH_WEB_IMAGE:-ghcr.io/proofmesh-org/proofmesh-daemon:web-latest}
     restart: unless-stopped
+    depends_on:
+      - host
     environment:
-      PROOFMESH_UPSTREAM: ${PROOFMESH_UPSTREAM:-host:8788}
+      PROOFMESH_UPSTREAM: host:8788
     ports:
       - "${PROOFMESH_BIND:-127.0.0.1}:${PROOFMESH_PORT:-8080}:8080"
     healthcheck:
@@ -49,3 +76,7 @@ services:
 
 volumes:
   db: {}
+  # entrypoint 的产物：host.token / verifier.token / tokens.json，均 0600。
+  state: {}
+  # 成员客户端制品（install.sh / client.pyz），以卷挂载提供、不烘进镜像。
+  artifacts: {}

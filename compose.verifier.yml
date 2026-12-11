@@ -1,0 +1,40 @@
+# 唯一的 verifier 定义：服务端一键栈通过 `include:` 引用本文件，用户独立部署也用同一份。
+#
+# 服务端用法：compose.yml 已 `include` 本文件，共享 `state` 卷——Host 的 entrypoint 会把
+# 本机 verifier 的令牌写到该卷的 `verifier.token`，本服务只读挂载。
+#
+# 用户独立部署：把 `compose.yml` 里的 `include:` 换成对本文件的 `include:`（或直接
+# `docker compose -f compose.verifier.yml up -d`），并用环境变量给出你自己的主机地址与
+# 令牌文件：
+#
+#   PROOFMESH_URL=https://proofmesh.example
+#   PROOFMESH_TOKEN_FILE=/etc/proofmesh/verifier.token   # 0600，内容为 Worker 设备令牌
+#   PROOFMESH_IMAGE_TIER=basic                            # 或 heavy
+#
+# 两种用法下本文件逐字节相同，因此 sha256 一致（验收第 6 条）。
+name: proofmesh
+
+services:
+  verifier:
+    image: ${PROOFMESH_VERIFIER_IMAGE:?set PROOFMESH_VERIFIER_IMAGE to a verifier image tag}
+    restart: unless-stopped
+    # Worker 在容器内运行，外层容器已是隔离边界，因此显式声明 sandbox-external，
+    # 不再在容器里套第二层沙箱。
+    command:
+      - "--url"
+      - "${PROOFMESH_URL:-http://host:8788}"
+      - "--token-file"
+      - "${PROOFMESH_TOKEN_FILE:-/state/verifier.token}"
+      - "--tier"
+      - "${PROOFMESH_IMAGE_TIER:-basic}"
+      - "--sandbox-external"
+    environment:
+      PROOFMESH_IMAGE_TIER: ${PROOFMESH_IMAGE_TIER:-basic}
+    volumes:
+      # 服务端：Host entrypoint 写好的 verifier.token；用户端：把 PROOFMESH_TOKEN_FILE
+      # 指向宿主机上的令牌文件并追加一个绑定挂载即可。
+      - state:/state:ro
+
+volumes:
+  # 与 compose.yml 同名，include 合并后是同一个卷。
+  state: {}
