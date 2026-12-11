@@ -1,8 +1,9 @@
 name: Daemon CI
 
-# Validates this repository on every change: the compose files must parse with and
-# without the parked host, and the console image recipe must build. Publishing
-# lives in images.yml.
+# 校验本仓：compose 形状必须符合目标形态（db + host + verifier + web，verifier 经
+# include 复用唯一一份定义），控制台镜像必须能构建并跑起来。host 镜像的构建放在
+# 单独 job，由仓库变量 PROOFMESH_BUILD_HOST_IMAGE 控制——引擎侧迁移入口就绪前
+# 它的入口步骤无法端到端验证。
 
 on:
   push:
@@ -17,22 +18,61 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: The default stack parses as db + web
+      - name: 目标形态解析通过（db + host + verifier + web）
         run: |
           cp .env.example .env
           sed -i 's/^POSTGRES_PASSWORD=$/POSTGRES_PASSWORD=ci-only/' .env
+          sed -i 's|^PROOFMESH_HOST_IMAGE=$|PROOFMESH_HOST_IMAGE=example.invalid/host:ci|' .env
+          sed -i 's|^PROOFMESH_VERIFIER_IMAGE=$|PROOFMESH_VERIFIER_IMAGE=example.invalid/verifier:ci|' .env
           docker compose config -q
           services="$(docker compose config --services | sort | tr '\n' ' ')"
-          test "$services" = "db web " || { echo "unexpected services: $services"; exit 1; }
-      - name: The parked host refuses to start without its secrets
+          test "$services" = "db host verifier web " || {
+            echo "unexpected services: $services"; exit 1; }
+      - name: verifier 来自 include，且 host 有鉴权健康检查
         run: |
-          if docker compose -f compose.yml -f compose.host.yml config -q 2>/dev/null; then
-            echo "compose.host.yml must fail loudly while the host is parked"; exit 1
+          docker compose config | tee /tmp/resolved.yml
+          # verifier 服务必须由 compose.verifier.yml 提供（唯一权威）
+          grep -q "PROOFMESH_IMAGE_TIER" /tmp/resolved.yml
+          # host 健康检查必须带 Bearer：开启凭据后 /api/health 需要鉴权
+          grep -q "Authorization: Bearer" /tmp/resolved.yml
+      - name: 缺少必填变量时必须拒绝启动
+        run: |
+          cp .env.example .env
+          if docker compose config -q 2>/dev/null; then
+            echo "compose must refuse to render without POSTGRES_PASSWORD"; exit 1
           fi
-          PROOFMESH_HOST_IMAGE=example.invalid/host:test \
-            PROOFMESH_DATABASE_URL=postgresql://u:p@db:5432/x \
-            PROOFMESH_RUST_TOKEN=t \
-            docker compose -f compose.yml -f compose.host.yml config -q
+      - name: entrypoint 与 bootstrap 静态检查
+        run: |
+          bash -n host/entrypoint.sh
+          python -m py_compile host/bootstrap.py
+
+  bootstrap:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 引导幂等、产物 0600、名册可被 Host 解析
+        run: |
+          state="$(mktemp -d)"
+          python host/bootstrap.py --state-dir "$state"
+          first="$(sha256sum "$state/host.token" "$state/tokens.json")"
+          python host/bootstrap.py --state-dir "$state"
+          second="$(sha256sum "$state/host.token" "$state/tokens.json")"
+          test "$first" = "$second" || { echo "bootstrap is not idempotent"; exit 1; }
+          for f in host.token verifier.token tokens.json; do
+            mode="$(stat -c '%a' "$state/$f")"
+            test "$mode" = "600" || { echo "$f has mode $mode, expected 600"; exit 1; }
+          done
+          python - "$state/tokens.json" <<'PY'
+          import json, sys
+          roster = json.load(open(sys.argv[1]))
+          assert roster, "roster must contain the local verifier entry"
+          entry = next(iter(roster.values()))
+          assert entry["role"] == "draft_verifier", entry
+          assert entry["roles"] == ["draft_verifier"], entry
+          PY
 
   image:
     runs-on: ubuntu-latest
@@ -46,7 +86,7 @@ jobs:
           ref: dev
           path: web-src
       - uses: docker/setup-buildx-action@v3
-      - name: Build the console image (amd64 only, no push)
+      - name: 构建控制台镜像（amd64，不推送）
         uses: docker/build-push-action@v6
         with:
           context: web-src
@@ -58,7 +98,7 @@ jobs:
             DAEMON_VERSION=ci
             WEB_VERSION=ci
             WEB_COMMIT=ci
-      - name: The image serves the console and proxies the API
+      - name: 镜像必须提供控制台、SPA 回退与 API 反代
         run: |
           docker run -d --rm --name daemon-ci -p 127.0.0.1:18080:8080 \
             -e PROOFMESH_UPSTREAM=127.0.0.1:9 proofmesh-daemon:ci
@@ -69,6 +109,33 @@ jobs:
           done
           test "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/)" = "200"
           test "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/deep/route)" = "200"
-          # 502 is the documented state while the host service is parked.
+          # 上游不可达时 API 必须是 502，而不是把 SPA 当成兜底页面返回
           test "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/health)" = "502"
           docker rm -f daemon-ci
+
+  host-image:
+    # 引擎侧迁移入口就绪前，入口步骤无法端到端验证；翻仓库变量即可启用。
+    if: ${{ vars.PROOFMESH_BUILD_HOST_IMAGE == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: daemon
+      - uses: actions/checkout@v4
+        with:
+          repository: ProofMesh-org/ProofMesh
+          ref: dev
+          path: engine-src
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: engine-src
+          file: daemon/host/Dockerfile
+          build-contexts: |
+            daemon=daemon
+          platforms: linux/amd64
+          load: true
+          tags: proofmesh-daemon:host-ci
+          build-args: |
+            DAEMON_VERSION=ci
+            ENGINE_COMMIT=ci
