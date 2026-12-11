@@ -64,7 +64,7 @@ entrypoint 幂等，不需要额外的 bootstrap 脚本或人工步骤：
 3. **引导**：生成 Host 管理令牌（`/state/host.token`，0600），**首次生成时把令牌与控制台地址一起打印到 stderr 一次**并提示立即保存；已存在则原样保留，重建容器不会让令牌失效；
 4. **启动**：交给 `pm-host` 前台运行。
 
-**成员令牌与 verifier 令牌不由本机生成**，而是由管理员在 WebUI 发放；verifier 令牌由运维落到验证节点自己的文件里。控制台地址按下面的顺序取：`PROOFMESH_PUBLIC_URL`（优先）→ `PROOFMESH_ORIGIN` → 由 web 发布的 `PROOFMESH_BIND` + `PROOFMESH_PORT` 推导（`0.0.0.0` / `::` 归一为回环地址，IPv6 加方括号）；端口是范围或由 Docker 临时选择时推导不出，提示在宿主机运行 `docker compose port web 8080` 查看。冷启动后 60 秒内 `/api/health`（携带令牌）与 `/join` 均为 200。上下文目录受权限保护：容器内 `id -u` 为 1000、`host.token` 为 `0600`、状态目录 `0700`，日志不出现令牌内容。`down` / `up` 数据不丢；`down -v` 后重新 bootstrap 成功并重新打印一次。
+**成员令牌与 verifier 令牌不由本机生成**，而是由管理员在 WebUI 发放；verifier 令牌由运维落到验证节点自己的文件里。控制台地址按下面的顺序取：`PROOFMESH_PUBLIC_URL`（优先）→ `PROOFMESH_ORIGIN` → 由 web 发布的 `PROOFMESH_BIND` + `PROOFMESH_PORT` 推导（`0.0.0.0` / `::` 归一为回环地址，IPv6 加方括号）；端口是范围或由 Docker 临时选择时推导不出，提示在宿主机运行 `docker compose port web 8080` 查看。冷启动后 60 秒内 `/api/health`（携带令牌）与 `/join` 均为 200。上下文目录受权限保护：容器内 `id -u` 为 1000、`host.token` 为 `0600`、状态目录 `0700`，除首启那一次打印外日志不出现令牌内容。`down` / `up` 数据不丢；`down -v` 后重新 bootstrap 成功并重新打印一次。
 
 > 令牌打印到 Host 容器的 stderr，因此也会留在该容器这一次启动的日志里（`docker compose logs host`）。取走后请按你的日志保留策略处理，不要把它贴到聊天、工单或版本库里。
 
@@ -151,7 +151,7 @@ web/Dockerfile         daemon-web：构建控制台并用 Caddy 托管
 host/Dockerfile        daemon-host：pm-host + 迁移运行时 + worker.pyz
 host/entrypoint.sh     daemon-host 入口：等库 → 迁移 → 引导 → 启动
 host/bootstrap.py      首启生成 Host 管理令牌，并把令牌与控制台地址打印一次
-tests/                 首启提示与 compose 环境透传的回归测试
+tests/                 首启提示、bootstrap 文件权限与 compose 环境透传的回归测试
 .github/workflows/     compose 校验、多架构镜像发布、两档 verifier 构建
 ```
 
