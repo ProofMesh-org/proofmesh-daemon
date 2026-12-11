@@ -45,6 +45,8 @@ jobs:
         run: |
           bash -n host/entrypoint.sh
           python -m py_compile host/bootstrap.py
+      - name: 首次启动提示使用控制台地址
+        run: python tests/test_first_run_notice.py
 
   bootstrap:
     runs-on: ubuntu-latest
