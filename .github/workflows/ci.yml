@@ -112,8 +112,12 @@ jobs:
           grep -q '请立即保存' "$err1" || { echo "first run is missing the save-now notice"; exit 1; }
           grep -q '控制台地址：http://127.0.0.1:8788/admin' "$err1" || {
             echo "first run is missing the console address"; exit 1; }
-          grep -q '发放成员令牌与 verifier 令牌' "$err1" || {
-            echo "first run is missing the token-issuance guidance"; exit 1; }
+          grep -q '发放成员令牌' "$err1" || {
+            echo "first run is missing the member-token issuance guidance"; exit 1; }
+          # verifier 令牌由 proofmesh-client 的 worker enroll 生成，控制台不再发放
+          if grep -q 'verifier 令牌' "$err1"; then
+            echo "first run must not claim the console issues verifier tokens"; exit 1
+          fi
           if grep -F -q -- "$token" "$err2"; then
             echo "second run printed the token again"; exit 1
           fi

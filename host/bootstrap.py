@@ -11,8 +11,8 @@ Everything else is deliberately absent:
   looking its hash up in ``member_tokens``, so a static file would be a second,
   weaker copy of the same authority;
 * no minted verifier token — a verifier is a separate deployment on a separate
-  machine, and its token is issued by an administrator and placed by the
-  operator in the verifier's own secret file, never in this directory.
+  machine, and its token is generated there by ``proofmesh-client``'s
+  ``worker enroll``; it never lives in this directory.
 
 The token is printed to stderr exactly once, at the moment it is generated, and
 that single notice also carries the console URL the administrator needs next:
@@ -143,7 +143,7 @@ def first_run_message(path: Path, token: str, base_url: str | None) -> str:
     else:
         lines.append(f"    控制台地址：{base_url.rstrip('/')}/admin")
     lines.extend([
-        "    用该令牌登录控制台，在 /admin 发放成员令牌与 verifier 令牌（本机不再生成任何令牌）。",
+        "    用该令牌登录控制台，在 /admin 发放成员令牌（本机不再生成任何令牌）。",
         "",
     ])
     return "\n".join(lines) + "\n"
