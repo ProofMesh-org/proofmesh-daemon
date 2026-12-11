@@ -169,6 +169,8 @@ jobs:
           fi
           test ! -s "$err2" || { echo "second run must stay completely silent"; exit 1; }
           echo "bootstrap: host.token only, 0600, printed once"
+      - name: 权限回归（umask 022 下创建即 0600、失败无临时残留）
+        run: python tests/test_bootstrap_permissions.py
 
   image:
     runs-on: ubuntu-latest
