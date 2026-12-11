@@ -1,0 +1,14 @@
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+
+# Build output
+dist/
+node_modules/
+
+# Editor and OS noise
+.DS_Store
+.idea/
+.vscode/
+*.swp

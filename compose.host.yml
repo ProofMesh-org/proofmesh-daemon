@@ -1,0 +1,42 @@
+# The parked host service (plan S8 / DAEMON-2 host half).
+#
+# Not loaded by the default stack. It is kept as a separate file for two reasons:
+# a service with required secrets would make `docker compose config` fail for the
+# db+web stack, and the image it needs cannot be built yet — the Rust Host has no
+# schema-migration entry point (see README.md).
+#
+# Once a host image exists and `pm-host` can migrate on its own:
+#   1. move this block into compose.yml (it is already written for that),
+#   2. drop the `:?` guards in favour of the entrypoint's own validation,
+#   3. `docker compose --profile host up -d` stops being a no-op.
+#
+# Until then, calling it explicitly fails loudly instead of starting a
+# half-configured control plane:
+#   docker compose -f compose.yml -f compose.host.yml up -d host
+name: proofmesh
+
+services:
+  host:
+    image: ${PROOFMESH_HOST_IMAGE:?no host image exists yet; see README.md}
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PROOFMESH_DATABASE_URL: ${PROOFMESH_DATABASE_URL:?set PROOFMESH_DATABASE_URL}
+      # The Host refuses a non-loopback bind without credentials, so the
+      # deployment must provide one.
+      PROOFMESH_RUST_BIND: ${PROOFMESH_RUST_BIND:-0.0.0.0:8788}
+      PROOFMESH_RUST_TOKEN: ${PROOFMESH_RUST_TOKEN:?set PROOFMESH_RUST_TOKEN}
+      PROOFMESH_RUST_ALLOW_PUBLIC_BIND: "1"
+      PROOFMESH_RUST_CLIENT_ARTIFACTS: "true"
+      RUST_LOG: ${RUST_LOG:-info}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - --header=\"Authorization: Bearer $${PROOFMESH_RUST_TOKEN}\" http://127.0.0.1:8788/api/health >/dev/null"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 20s
+
+volumes:
+  db: {}

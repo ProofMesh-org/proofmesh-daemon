@@ -1,0 +1,74 @@
+name: Daemon CI
+
+# Validates this repository on every change: the compose files must parse with and
+# without the parked host, and the console image recipe must build. Publishing
+# lives in images.yml.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The default stack parses as db + web
+        run: |
+          cp .env.example .env
+          sed -i 's/^POSTGRES_PASSWORD=$/POSTGRES_PASSWORD=ci-only/' .env
+          docker compose config -q
+          services="$(docker compose config --services | sort | tr '\n' ' ')"
+          test "$services" = "db web " || { echo "unexpected services: $services"; exit 1; }
+      - name: The parked host refuses to start without its secrets
+        run: |
+          if docker compose -f compose.yml -f compose.host.yml config -q 2>/dev/null; then
+            echo "compose.host.yml must fail loudly while the host is parked"; exit 1
+          fi
+          PROOFMESH_HOST_IMAGE=example.invalid/host:test \
+            PROOFMESH_DATABASE_URL=postgresql://u:p@db:5432/x \
+            PROOFMESH_RUST_TOKEN=t \
+            docker compose -f compose.yml -f compose.host.yml config -q
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: daemon
+      - uses: actions/checkout@v4
+        with:
+          repository: ProofMesh-org/proofmesh-web
+          ref: dev
+          path: web-src
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the console image (amd64 only, no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: web-src
+          file: daemon/web/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: proofmesh-daemon:ci
+          build-args: |
+            DAEMON_VERSION=ci
+            WEB_VERSION=ci
+            WEB_COMMIT=ci
+      - name: The image serves the console and proxies the API
+        run: |
+          docker run -d --rm --name daemon-ci -p 127.0.0.1:18080:8080 \
+            -e PROOFMESH_UPSTREAM=127.0.0.1:9 proofmesh-daemon:ci
+          for attempt in $(seq 1 20); do
+            code="$(curl -s -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/healthz || true)"
+            [ "$code" = "200" ] && break
+            sleep 1
+          done
+          test "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/)" = "200"
+          test "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/deep/route)" = "200"
+          # 502 is the documented state while the host service is parked.
+          test "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/health)" = "502"
+          docker rm -f daemon-ci

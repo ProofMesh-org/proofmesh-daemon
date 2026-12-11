@@ -1,0 +1,80 @@
+name: Console image
+
+# Builds the ProofMesh console image from a proofmesh-web checkout and publishes
+# it as linux/amd64 + linux/arm64 (plan S8 / DAEMON-9). The recipe lives here; the
+# source lives in proofmesh-web, so the workflow checks both out.
+#
+# Image: ghcr.io/<owner>/proofmesh-daemon:web-<web-commit>
+#        ghcr.io/<owner>/proofmesh-daemon:web-latest
+#
+# Tags carry the web commit because the image *is* the web build; the daemon
+# version is recorded as an OCI label instead of a second mutable tag.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'web/**'
+      - '.github/workflows/images.yml'
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: console-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: daemon
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ProofMesh-org/proofmesh-web
+          ref: dev
+          path: web-src
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: ref
+        run: |
+          commit="$(git -C web-src rev-parse --short=12 HEAD)"
+          version="$(node -p "require('./web-src/package.json').version")"
+          echo "tag=web-${commit}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "commit=${commit}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: web-src
+          file: daemon/web/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/proofmesh-daemon:${{ steps.ref.outputs.tag }}
+            ghcr.io/${{ github.repository_owner }}/proofmesh-daemon:web-latest
+          build-args: |
+            DAEMON_VERSION=${{ github.sha }}
+            WEB_VERSION=${{ steps.ref.outputs.version }}
+            WEB_COMMIT=${{ steps.ref.outputs.commit }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Record the published digest
+        run: |
+          echo "published ${{ steps.ref.outputs.tag }} (web ${{ steps.ref.outputs.version }}, commit ${{ steps.ref.outputs.commit }})" \
+            >> "$GITHUB_STEP_SUMMARY"
+          echo "architectures: linux/amd64, linux/arm64" >> "$GITHUB_STEP_SUMMARY"
