@@ -1,13 +1,16 @@
 name: proofmesh
 
-# 服务端一键栈：db + host + web，verifier 段默认开启（见 compose.verifier.yml）。
+# 服务端一键栈：db + host + web 三个服务。verifier 不随本栈交付。
 #
 #   cp .env.example .env
 #   docker compose up -d
 #
-# 外接数据库：设置 PROOFMESH_DATABASE_URL 并让 db 走关闭的 profile，不另设 overlay 文件。
-include:
-  - compose.verifier.yml
+# 外接数据库：设置 PROOFMESH_DATABASE_URL，用 `docker compose up -d host web` 跳过 db，
+# 不另设 overlay 文件。
+#
+# verifier 属于另一侧：需要验证算力的节点在自己的机器上按 compose.verifier.yml 独立
+# 起容器，自带管理员发放的令牌。本文件不 include 它，Host 的 state 卷也永远不挂给
+# 任何其它服务。
 
 services:
   db:
@@ -25,7 +28,7 @@ services:
       timeout: 5s
       retries: 10
       start_period: 10s
-    # 外接库时整个服务不参与：`docker compose up -d web verifier` 即可。
+    # 外接库时整个服务不参与：`docker compose up -d host web` 即可。
 
   host:
     image: ${PROOFMESH_HOST_IMAGE:?set PROOFMESH_HOST_IMAGE to a daemon-host image tag}
@@ -49,11 +52,12 @@ services:
       PROOFMESH_PORT: ${PROOFMESH_PORT:-8080}
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
+      # state 是 Host 私有卷，唯一内容是 host.token（0600）。不得挂给任何其它服务。
       - state:/state
       - artifacts:/artifacts:ro
     healthcheck:
       # 带 Bearer：开启凭据后 /api/health 需要鉴权；该端点不受 drain 门限影响，
-      # 因此排空中的 Host 仍然健康。
+      # 因此排空中的 Host 仍然健康。令牌与校验方同容器，不跨容器读。
       test:
         - "CMD-SHELL"
         - 'wget -q -O /dev/null --header="Authorization: Bearer $$(cat /state/host.token)" http://127.0.0.1:8788/api/health'
@@ -80,7 +84,8 @@ services:
 
 volumes:
   db: {}
-  # entrypoint 的产物：host.token / verifier.token / tokens.json，均 0600。
+  # Host 私有卷：仅 host.token（0600），由 entrypoint 首启生成并打印一次。
+  # 不挂给 web，也不挂给任何独立部署的 verifier。
   state: {}
   # 成员客户端制品（install.sh / client.pyz），以卷挂载提供、不烘进镜像。
   artifacts: {}

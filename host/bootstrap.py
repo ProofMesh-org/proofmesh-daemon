@@ -1,88 +1,76 @@
-"""Generate the credentials a fresh Host needs, idempotently.
+"""Create the Host's own credential, idempotently.
 
-Two artefacts land in the state directory, both mode 0600:
+The state directory holds exactly one secret: ``host.token`` (mode 0600), the
+Host administrative credential. The Rust Host reads it from
+``PROOFMESH_RUST_HOST_TOKEN``, which the entrypoint exports from this file.
 
-* ``host.token`` — the operator credential. The Rust Host reads it from
-  ``PROOFMESH_RUST_HOST_TOKEN``, which the entrypoint exports from this file.
-* ``tokens.json`` — the static member roster the Host reads from
-  ``PROOFMESH_TOKENS_FILE``. Its format is the one the Rust Host parses:
-  ``{"<secret>": {"member_id": ..., "role": ..., "roles": [...]}}``.
+Everything else is deliberately absent:
 
-The local verifier node gets its own entry here, so the verifier container can run
-inside the same compose stack without an out-of-band enrolment step.
+* no member roster — member credentials are issued by an administrator in the
+  console and stored in the database as hashes; the Host verifies a bearer by
+  looking its hash up in ``member_tokens``, so a static file would be a second,
+  weaker copy of the same authority;
+* no minted verifier token — a verifier is a separate deployment on a separate
+  machine, and its token is issued by an administrator and placed by the
+  operator in the verifier's own secret file, never in this directory.
 
-Nothing is regenerated when the files already exist: recreating a container must
-not invalidate credentials the team is already using. ``--first-run-notice`` prints
-the one-time bootstrap instructions and then leaves a marker so a restart stays
-quiet.
+The token is printed to stderr exactly once, at the moment it is generated, and
+that single notice also carries the console URL the administrator needs next:
+``PROOFMESH_PUBLIC_URL`` (or, failing that, ``PROOFMESH_ORIGIN``) when set,
+otherwise the address Compose publishes (``PROOFMESH_BIND`` +
+``PROOFMESH_PORT``), or a pointer to ``docker compose port web 8080`` when
+Docker selected a port range or an ephemeral port. A later start finds the file
+and stays silent: recreating a container must not rotate a credential the team
+is already using.
+
+The first-run marker of the previous model is gone with the roster it guarded:
+"already bootstrapped" is now simply "``host.token`` exists", and the only
+one-time output is the token notice (token + console address).
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import secrets
 import sys
 from pathlib import Path
 
 HOST_TOKEN = "host.token"
-VERIFIER_TOKEN = "verifier.token"
-ROSTER = "tokens.json"
-NOTICE = "first-run.done"
 
-LOCAL_MEMBER = "local-verifier"
-LOCAL_ROLE = "draft_verifier"
+# 32 bytes of urlsafe base64 ≈ 256 bits of entropy; length is not the point, the
+# token is compared as an opaque bearer and never parsed.
+TOKEN_BYTES = 32
 
 
 def _write_private(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` atomically, never leaving it group/world readable."""
     temporary = path.with_name("." + path.name + ".tmp")
     temporary.write_text(text, encoding="utf-8")
     os.chmod(temporary, 0o600)
     os.replace(temporary, path)
 
 
-def _read_roster(path: Path) -> dict:
-    if not path.exists():
-        return {}
-    raw = path.read_text(encoding="utf-8").strip()
-    if not raw:
-        return {}
-    data = json.loads(raw)
-    if not isinstance(data, dict):
-        raise SystemExit(f"{path} is not a JSON object; refusing to overwrite it")
-    return data
+def ensure_host_token(state: Path) -> tuple[Path, str | None]:
+    """Create ``host.token`` when missing and return ``(path, freshly_minted)``.
 
-
-def bootstrap(state: Path) -> dict:
-    """Create what is missing and return the resulting paths."""
+    ``freshly_minted`` is the plaintext token only on the run that generated it;
+    every later run returns ``None`` so nothing can print it again.
+    """
     state.mkdir(parents=True, exist_ok=True)
     os.chmod(state, 0o700)
 
-    host_token = state / HOST_TOKEN
-    if not host_token.exists():
-        _write_private(host_token, secrets.token_urlsafe(32) + "\n")
-
-    verifier_token = state / VERIFIER_TOKEN
-    if not verifier_token.exists():
-        _write_private(verifier_token, secrets.token_urlsafe(32) + "\n")
-
-    roster_path = state / ROSTER
-    roster = _read_roster(roster_path)
-    secret = verifier_token.read_text(encoding="utf-8").strip()
-    if secret and secret not in roster:
-        roster[secret] = {"member_id": LOCAL_MEMBER, "role": LOCAL_ROLE,
-                          "roles": [LOCAL_ROLE]}
-        _write_private(roster_path, json.dumps(roster, indent=2, sort_keys=True) + "\n")
-    elif not roster_path.exists():
-        _write_private(roster_path, "{}\n")
-
-    # The Host rejects a roster that other users can read; keep the invariant here
-    # so a bind-mounted state directory cannot silently weaken it.
-    for path in (host_token, verifier_token, roster_path):
+    path = state / HOST_TOKEN
+    if path.exists():
+        # Keep the existing credential byte for byte. Only re-tighten a mode a
+        # bind-mounted state directory might have widened; never rewrite content.
         if path.stat().st_mode & 0o077:
             os.chmod(path, 0o600)
-    return {"host": host_token, "verifier": verifier_token, "roster": roster_path}
+        return path, None
+
+    token = secrets.token_urlsafe(TOKEN_BYTES)
+    _write_private(path, token + "\n")
+    return path, token
 
 
 def _console_base_url() -> str | None:
@@ -101,35 +89,45 @@ def _console_base_url() -> str | None:
     return f"http://{host}:{port}"
 
 
-def first_run_notice(state: Path, base_url: str | None) -> int:
-    marker = state / NOTICE
-    if marker.exists():
-        return 0
-    print("", file=sys.stderr)
-    print("ProofMesh 首次启动完成。管理员接入：", file=sys.stderr)
-    print(f"  1. 导入 Host 令牌：{state / HOST_TOKEN}（0600，勿贴到聊天或日志）", file=sys.stderr)
+def first_run_message(path: Path, token: str, base_url: str | None) -> str:
+    """The one and only rendering of the token. Kept separate so tests can count it."""
+    lines = [
+        "",
+        "==> 已生成 Host 管理令牌（首启，仅显示这一次）",
+        token,
+        "    请立即保存，之后不会再次显示。",
+        f"    文件：{path}（0600，仅 Host 容器可读）",
+    ]
     if base_url is None:
-        print("  2. 在宿主机运行 docker compose port web 8080 查看发布端口，再打开控制台的 /admin 创建团队邀请码",
-              file=sys.stderr)
+        lines.append(
+            "    控制台地址：在宿主机运行 docker compose port web 8080 查看发布端口，"
+            "再打开控制台的 /admin"
+        )
     else:
-        print(f"  2. 打开 {base_url.rstrip('/')}/admin 创建团队邀请码", file=sys.stderr)
-    print("  3. 本机验证节点已用独立令牌登记在 tokens.json 中", file=sys.stderr)
-    print("", file=sys.stderr)
-    _write_private(marker, "1\n")
-    return 0
+        lines.append(f"    控制台地址：{base_url.rstrip('/')}/admin")
+    lines.extend([
+        "    用该令牌登录控制台，在 /admin 发放成员令牌与 verifier 令牌（本机不再生成任何令牌）。",
+        "",
+    ])
+    return "\n".join(lines) + "\n"
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--state-dir", type=Path, required=True)
-    parser.add_argument("--first-run-notice", action="store_true",
-                        help="print the one-time admin bootstrap notice and exit")
-    parser.add_argument("--base-url", help="override the console URL in the first-run notice")
+    parser = argparse.ArgumentParser(
+        description="Generate the Host administrative token on first start."
+    )
+    parser.add_argument("--state-dir", type=Path, required=True,
+                        help="Host-private state directory (mode 0700)")
+    parser.add_argument("--base-url",
+                        help="override the console URL printed with a freshly minted token")
     args = parser.parse_args(argv)
-    if args.first_run_notice:
+
+    path, token = ensure_host_token(args.state_dir)
+    if token is not None:
         base_url = _console_base_url() if args.base_url is None else args.base_url
-        return first_run_notice(args.state_dir, base_url)
-    bootstrap(args.state_dir)
+        # The only place this process ever writes the secret. Everything else
+        # (logging, error messages, tracebacks) must stay token-free.
+        sys.stderr.write(first_run_message(path, token, base_url))
     return 0
 
 
