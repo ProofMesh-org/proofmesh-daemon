@@ -53,9 +53,12 @@ jobs:
         run: |
           commit="$(git -C web-src rev-parse --short=12 HEAD)"
           version="$(node -p "require('./web-src/package.json').version")"
+          # GHCR requires a lowercase repository name; the org name is not.
+          owner="$(printf '%s' '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
           echo "tag=web-${commit}" >> "$GITHUB_OUTPUT"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "commit=${commit}" >> "$GITHUB_OUTPUT"
+          echo "owner=${owner}" >> "$GITHUB_OUTPUT"
 
       - uses: docker/build-push-action@v6
         with:
@@ -64,8 +67,8 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            ghcr.io/${{ github.repository_owner }}/proofmesh-daemon:${{ steps.ref.outputs.tag }}
-            ghcr.io/${{ github.repository_owner }}/proofmesh-daemon:web-latest
+            ghcr.io/${{ steps.ref.outputs.owner }}/proofmesh-daemon:${{ steps.ref.outputs.tag }}
+            ghcr.io/${{ steps.ref.outputs.owner }}/proofmesh-daemon:web-latest
           build-args: |
             DAEMON_VERSION=${{ github.sha }}
             WEB_VERSION=${{ steps.ref.outputs.version }}
