@@ -29,7 +29,7 @@ jobs:
           test "$services" = "db host web " || {
             echo "unexpected services: $services"; exit 1; }
           docker compose config --format json > /tmp/resolved.json
-          python - /tmp/resolved.json <<'PY'
+          python3 - /tmp/resolved.json <<'PY'
           import json, sys
           doc = json.load(open(sys.argv[1]))
           services = doc["services"]
@@ -48,6 +48,15 @@ jobs:
           assert "/run/proofmesh/token" not in text, "server stack must not mount a verifier token"
           # host 健康检查必须带 Bearer（同容器内读 host.token）
           assert "Authorization: Bearer" in text, "host healthcheck must authenticate"
+          # 首启提示的控制台地址来自 compose 透传的发布地址/绑定/端口
+          env = services["host"]["environment"]
+          assert env["PROOFMESH_PUBLIC_URL"] == "", env["PROOFMESH_PUBLIC_URL"]
+          assert env["PROOFMESH_BIND"] == "127.0.0.1", env["PROOFMESH_BIND"]
+          assert env["PROOFMESH_PORT"] == "8080", env["PROOFMESH_PORT"]
+          web_port = services["web"]["ports"][0]
+          assert web_port["host_ip"] == "127.0.0.1", web_port
+          assert str(web_port["published"]) == "8080", web_port
+          assert int(web_port["target"]) == 8080, web_port
           print("default stack: db host web; state is host-private")
           PY
       - name: 缺少必填变量时必须拒绝启动
@@ -60,7 +69,7 @@ jobs:
         run: |
           PROOFMESH_VERIFIER_IMAGE=example.invalid/verifier:ci \
             docker compose -f compose.verifier.yml config --format json > /tmp/verifier.json
-          python - /tmp/verifier.json <<'PY'
+          python3 - /tmp/verifier.json <<'PY'
           import json, sys
           doc = json.load(open(sys.argv[1]))
           assert list(doc["services"]) == ["verifier"], list(doc["services"])
@@ -103,7 +112,9 @@ jobs:
       - name: entrypoint 与 bootstrap 静态检查
         run: |
           bash -n host/entrypoint.sh
-          python -m py_compile host/bootstrap.py
+          python3 -m py_compile host/bootstrap.py
+      - name: 首次启动提示（令牌一次 + 控制台地址）
+        run: python3 tests/test_first_run_notice.py
 
   bootstrap:
     runs-on: ubuntu-latest
@@ -117,6 +128,9 @@ jobs:
           state="$(mktemp -d)"
           err1="$(mktemp)"
           err2="$(mktemp)"
+
+          # 环境推导：默认无 PROOFMESH_* 时，独立 Host 回落到 127.0.0.1:8788。
+          unset PROOFMESH_PUBLIC_URL PROOFMESH_ORIGIN PROOFMESH_BIND PROOFMESH_PORT
 
           # umask 022：即使调用方宽松，产物也必须是 0600
           ( umask 022; python host/bootstrap.py --state-dir "$state" 2>"$err1" )
@@ -143,12 +157,17 @@ jobs:
           count1="$(grep -F -c -x -- "$token" "$err1" || true)"
           test "$count1" = "1" || { echo "first run printed the token $count1 times, expected 1"; exit 1; }
           grep -q '请立即保存' "$err1" || { echo "first run is missing the save-now notice"; exit 1; }
+          grep -q '控制台地址：http://127.0.0.1:8788/admin' "$err1" || {
+            echo "first run is missing the console address"; exit 1; }
+          grep -q '发放成员令牌与 verifier 令牌' "$err1" || {
+            echo "first run is missing the token-issuance guidance"; exit 1; }
           if grep -F -q -- "$token" "$err2"; then
             echo "second run printed the token again"; exit 1
           fi
           if grep -q '请立即保存' "$err2"; then
             echo "second run repeated the first-run notice"; exit 1
           fi
+          test ! -s "$err2" || { echo "second run must stay completely silent"; exit 1; }
           echo "bootstrap: host.token only, 0600, printed once"
 
   image:

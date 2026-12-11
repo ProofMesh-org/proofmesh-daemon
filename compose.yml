@@ -46,6 +46,10 @@ services:
       PROOFMESH_RUST_ROUTES: ${PROOFMESH_RUST_ROUTES:-health,runtime,live,tiers,notices,tasks,metrics,verifiers,mcp,planner}
       PROOFMESH_RUST_CLIENT_ARTIFACTS: "true"
       PROOFMESH_ORIGIN: ${PROOFMESH_ORIGIN:-}
+      # 首启提示使用显式地址，或使用下方 web 服务发布的地址和端口。
+      PROOFMESH_PUBLIC_URL: ${PROOFMESH_PUBLIC_URL:-}
+      PROOFMESH_BIND: ${PROOFMESH_BIND:-127.0.0.1}
+      PROOFMESH_PORT: ${PROOFMESH_PORT:-8080}
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
       # state 是 Host 私有卷，唯一内容是 host.token（0600）。不得挂给任何其它服务。
