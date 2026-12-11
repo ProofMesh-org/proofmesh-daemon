@@ -83,10 +83,13 @@ jobs:
           assert mount["target"] == "/run/proofmesh/token", mount
           assert mount["read_only"] is True, mount
           assert "state" not in json.dumps(doc), "verifier must not reference the Host state volume"
+          # 权限收紧：Worker 不需要任何 capability，也不允许在容器内提权
+          assert svc.get("cap_drop") == ["ALL"], svc.get("cap_drop")
+          assert svc.get("security_opt") == ["no-new-privileges:true"], svc.get("security_opt")
           command = svc["command"]
           assert "--token-file" in command, command
           assert command[command.index("--token-file") + 1] == "/run/proofmesh/token", command
-          print("verifier: single read-only token file, no Host volume")
+          print("verifier: single read-only token file, no Host volume, caps dropped")
           PY
       - name: verifier 容器（UID 1000）里看不到 host.token
         run: |

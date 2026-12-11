@@ -20,12 +20,16 @@
 # 隔离边界：本服务只挂自己那一个令牌文件（只读），不引用 Host 的 state 卷，因此拿不到
 # Host 管理令牌，也没有任何成员名册可读。令牌文件缺失时由 docker 在启动时报错；这里刻意
 # 不用 `${VAR:?}`——那类写法会让渲染阶段直接失败，与「先渲染、后落令牌」的运维顺序冲突。
+# Worker 不需要任何 Linux capability，也不在容器内提权，因此 drop 掉全部 capability 并
+# 禁止新特权（no-new-privileges）。
 name: proofmesh
 
 services:
   verifier:
     image: ${PROOFMESH_VERIFIER_IMAGE:?set PROOFMESH_VERIFIER_IMAGE to a verifier image tag}
     restart: unless-stopped
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
     # Worker 在容器内运行，外层容器已是隔离边界，因此显式声明 sandbox-external，
     # 不再在容器里套第二层沙箱。
     command:
