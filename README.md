@@ -81,7 +81,13 @@ docker compose config -q
 docker compose up -d
 ```
 
-兼容镜像的默认管理入口为 `http://127.0.0.1:8080/admin`。通过 HTTPS 反代访问时使用公开站点的 `/admin`。管理员使用 Host 管理令牌登录后可发放成员令牌。
+管理页面默认位于 `http://127.0.0.1:8080/admin`。通过 HTTPS 反代访问时使用公开站点的 `/admin`。
+
+**发放成员令牌需要管理接口。** 当前 Engine 的 `/api/admin/tokens` 要求显式启用 `admin-control`，本仓默认配置未启用。请先限制管理接口的访问范围，再按以下步骤启用。
+
+1. 在 `.env` 的 `PROOFMESH_RUST_ROUTES` 列表中追加 `admin-control`，保留原有路由。首次设置可参考 `.env.example`。若镜像已设置更高优先级的 `PROOFMESH_CAPABILITIES`，请修改该列表。
+2. 若原值为 `none`，请用所需的完整列表替换它。`none` 只能单独使用。保留健康检查所需的 `health`。
+3. 使用下方对应数据库的更新命令重建 Host 容器。详见 [Engine 路由配置](https://github.com/ProofMesh-org/ProofMesh/blob/dev/docs/HOST_CONFIG_REFERENCE.md)。
 
 ### 外接数据库
 
@@ -102,7 +108,7 @@ docker compose up -d --no-deps host web
 
 已安装 v3 Python 包时，也可运行 `python -m proofmesh_client login --url "$PROOFMESH_URL" --install verifier`，其中 `PROOFMESH_URL` 为目标 HTTPS 站点。安装器通过容器环境变量传入个人凭据，拥有 Docker 管理权限的人可见。请限制对 Docker 和渲染后配置的访问。
 
-环境要求见客户端[兼容矩阵](https://github.com/ProofMesh-org/proofmesh-client/blob/main/docs/COMPATIBILITY.md)。维护者可参考 Engine 的 [deploy/verifier 模板](https://github.com/ProofMesh-org/ProofMesh/tree/dev/deploy/verifier)。
+环境要求见客户端[兼容矩阵](https://github.com/ProofMesh-org/proofmesh-client/blob/main/docs/COMPATIBILITY.md)。维护者可参考 Engine 的 [deploy/verifier 模板](https://github.com/ProofMesh-org/ProofMesh/tree/dev/deploy/verifier)。不同版本的 `PM_VERIFY_LEAN_MEMORY_MB` 默认值可能不同，请以所用安装器内置的模板为准。
 
 ### 从旧版独立 verifier 升级
 

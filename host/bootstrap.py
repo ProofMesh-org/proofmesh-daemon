@@ -177,7 +177,7 @@ def first_run_message(path: Path, token: str, base_url: str | None) -> str:
     else:
         lines.append(f"    控制台地址：{base_url.rstrip('/')}/admin")
     lines.extend([
-        "    用该令牌登录控制台，在 /admin 发放成员令牌（本机不再生成任何令牌）。",
+        "    启用管理接口（admin-control）后，用该令牌登录控制台，在 /admin 发放成员令牌。",
         "",
     ])
     return "\n".join(lines) + "\n"

@@ -87,6 +87,7 @@ class BootstrapNoticeTests(unittest.TestCase):
         # ... together with the save-now hint, the console address and the next step.
         self.assertIn("请立即保存，之后不会再次显示", result.stderr)
         self.assertIn("控制台地址：http://127.0.0.1:8181/admin", result.stderr)
+        self.assertIn("admin-control", result.stderr)
         self.assertIn("发放成员令牌", result.stderr)
         # Client v3 installer option 4 handles draft verifier credentials separately.
         self.assertNotIn("verifier 令牌", result.stderr)
@@ -282,6 +283,13 @@ esac
             self.run_entrypoint(host, state)
         self.assertFalse((state / "started").exists())
         self.assertNotIn("starting pm-host", result.exception.stderr)
+
+    def test_admin_routes_require_explicit_opt_in(self):
+        key = "PROOFMESH_RUST_ROUTES"
+        defaults = [route.strip() for route in self.host_environment({})[key].split(",")]
+        self.assertTrue({"admin", "admin-control"}.isdisjoint(defaults))
+        routes = ",".join([*defaults, "admin-control"])
+        self.assertEqual(self.host_environment({key: routes})[key], routes)
 
     def test_external_database_url_reaches_host_only(self):
         url = "postgresql://example.invalid/proofmesh"
