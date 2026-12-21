@@ -88,8 +88,7 @@ class BootstrapNoticeTests(unittest.TestCase):
         self.assertIn("请立即保存，之后不会再次显示", result.stderr)
         self.assertIn("控制台地址：http://127.0.0.1:8181/admin", result.stderr)
         self.assertIn("发放成员令牌", result.stderr)
-        # The verifier token comes from ``proofmesh-client``'s ``worker enroll``, so
-        # the console notice must not promise to issue it.
+        # Client v3 installer option 4 handles draft verifier credentials separately.
         self.assertNotIn("verifier 令牌", result.stderr)
 
         # One artefact only, with the modes the credential model promises.
@@ -205,7 +204,7 @@ case "$1" in
     *) exit 1 ;;
 esac
 """)
-        self.stub("pm-host", "exit 0\n")
+        self.stub("pm-host", '[[ -n "$PROOFMESH_RUST_HOST_TOKEN" ]]\n')
 
     def stub(self, name, body):
         path = self.root / name
@@ -271,6 +270,25 @@ esac
                     self.assertNotIn("控制台地址：http", stderr)
                 else:
                     self.assertIn("控制台地址：" + expected, stderr)
+
+    def test_entrypoint_stops_if_reading_the_published_token_fails(self):
+        host = self.host_environment({})
+        state = self.root / "entrypoint-state"
+        run_bootstrap(state)
+        self.stub("pm-host", 'touch "$PROOFMESH_STATE_DIR/started"')
+        # A partial read must fail even if the empty-token guard would pass.
+        self.stub("cat", 'if [[ $# == 0 ]]; then exec /bin/cat; fi\necho partial\nexit 1')
+        with self.assertRaises(subprocess.CalledProcessError) as result:
+            self.run_entrypoint(host, state)
+        self.assertFalse((state / "started").exists())
+        self.assertNotIn("starting pm-host", result.exception.stderr)
+
+    def test_external_database_url_reaches_host_only(self):
+        url = "postgresql://example.invalid/proofmesh"
+        services = self.render({"PROOFMESH_DATABASE_URL": url})["services"]
+        self.assertEqual(services["host"]["environment"]["PROOFMESH_DATABASE_URL"], url)
+        for name in ("web", "db"):
+            self.assertNotIn("PROOFMESH_DATABASE_URL", services[name]["environment"])
 
     def test_entrypoint_prints_token_once_and_stays_silent(self):
         host = self.host_environment({})
