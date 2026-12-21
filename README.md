@@ -4,11 +4,11 @@ ProofMesh 的**服务端打包与部署**仓：镜像、compose 编排、entrypo
 
 ## 部署形态
 
-服务端栈是一套 Compose 起三个服务（`db` + `host` + `web`），空机器上一条命令完成首启；需要验证算力的节点不在服务端栈里，它的部署定义见[用户端 verifier](#用户端-verifier)。当前可用的入口见[快速开始](#快速开始)。
+本仓的部署目标是用 Docker Compose 启动 `db`、`host`、`web` 三个服务。当前可单独[预览控制台](#预览控制台)。启动完整栈需要自行提供兼容的 Host 镜像，详见[镜像](#镜像)。
 
 ```
             ┌───────────────────────────┐
-   :443 ───▶│ web   Caddy 静态 + 反代     │
+边缘代理 ──▶│ web   Caddy 静态 + 反代     │
             │       /api /mcp /auth      │
             └────────────┬──────────────┘
                          ▼
@@ -22,47 +22,33 @@ ProofMesh 的**服务端打包与部署**仓：镜像、compose 编排、entrypo
             └───────────────────────────┘
 ```
 
-- **三服务**：`db`、`host`、`web`。外接数据库时设 `PROOFMESH_DATABASE_URL`，并用 `docker compose up -d host web` 跳过 `db`。
-- **控制台与 Host 同源**：`web` 同时托管静态资源并反代 API，浏览器不需要 CORS，Host 的 `__Host-` cookie 保持有效；TLS 由前置边缘终止。
-- **verifier 不随服务端交付**：服务端栈只跑控制面；用户端 verifier 的部署定义在 [`proofmesh-client`](https://github.com/ProofMesh-org/proofmesh-client) 的 `deploy/verifier/`（见[用户端 verifier](#用户端-verifier)），本仓不提供它的 compose，`compose.yml` 也不 include 任何 verifier 文件。
-- **凭据边界**：见下一节。Host 的 `state` 卷是 Host 私有，永远不挂给任何其它服务。
+- 默认启动 `db`、`host`、`web`。使用现有 PostgreSQL 时请按[外接数据库](#外接数据库)的步骤只启动后两个服务。
+- **控制台与 Host 同源**：`web` 同时托管静态资源并反代 API，TLS 由前置边缘代理终止。
+- **独立验证节点**由用户在自己的设备上安装。默认栈不包含 verifier 或独立草稿服务，参见[客户端接入步骤](#独立验证节点verifier)。
 
 ## 镜像
 
-| 镜像 | 内容 |
-| :--- | :--- |
-| `daemon-host` | `pm-host` 控制面 + 迁移所需的 Python 运行时 + `worker.pyz` |
-| `daemon-web` | Caddy + 控制台静态产物 |
+`web/Dockerfile` 和 `host/Dockerfile` 分别构建控制台与 Host。Console image 工作流发布 `linux/amd64` 和 `linux/arm64` 的控制台镜像。
 
-- **单镜像双入口**：`daemon-host` 与 `daemon-web` 用同一 tag、不同 `command`，compose 里不出现两份构建。
-- **多架构**：CI 用 `buildx` 同时构建 `linux/amd64` + `linux/arm64`。
-- **provenance 用 OCI label**：镜像 label 记录 engine commit、web commit 与 daemon 版本，不另存 manifest 文件。daemon 使用自有语义版本，与 engine/web/client 的版本解耦。
+**Host 构建尚未适配 Engine 的 `dev` 分支。** 本仓默认使用 Rust 1.83，依赖旧的 `scripts/build_worker.py` 和 Python 迁移入口。当前 Engine 需要 Rust 1.88 或更高版本、`tools` 目录和原生 `pm-host --migrate`，已移除旧打包脚本。
+
+Daemon CI 检查 Compose 配置、凭据引导和控制台镜像。首启提示测试会模拟数据库等待、迁移和 Host 进程。`host-image` 作业仅在仓库变量 `PROOFMESH_BUILD_HOST_IMAGE=true` 时执行，目前跳过。CI 通过不能证明完整栈可启动。
 
 ## 凭据边界
 
-两种由本仓管理的凭据，两条路径，互不交叉：
-
-| 凭据 | 谁产生 | 存在哪 | 谁能读 |
-| :--- | :--- | :--- | :--- |
-| Host 管理令牌 | Host 首启生成，**打印一次** | Host 私有卷 `/state`（0600） | 只有 Host 容器 |
-| 成员令牌 | **管理员在 WebUI 发放**（DB 存哈希） | 数据库 | Host 校验时 |
-
-- **没有成员名册文件**：`tokens.json` 这类全量名册不再存在，也没有任何自动铸造的令牌。Host 只读自己那一份 `host.token`；成员令牌按哈希在数据库里校验。
-- **`state` 卷是 Host 私有**：唯一内容是 `host.token`，不挂给 `web`，也不挂给任何其它服务。
-- **用户端 verifier 的令牌不属于本仓**：它跟随 [`proofmesh-client`](https://github.com/ProofMesh-org/proofmesh-client) 的 `deploy/verifier/`，由 `worker enroll` 生成，落在该部署自己的环境里。
+- **Host 管理令牌**保存在 `/state/host.token`（`0600`），状态目录权限为 `0700`。Compose 仅将 `state` 卷挂给 Host。宿主机管理员和拥有 Docker 管理权限的人员仍可读取卷或容器日志。
+- **成员令牌**由管理员在控制台发放。引导脚本不生成成员名册或验证节点凭据。
+- **草稿服务个人凭据**由 Client v3 安装器管理，与 Host 管理令牌分开保存。不要将 Host 管理令牌或 GitHub PAT 填入验证节点配置，也不要将草稿凭据写入本仓的 `.env`。
 
 ## 首次启动
 
-entrypoint 幂等，不需要额外的 bootstrap 脚本或人工步骤：
+使用兼容镜像时，入口脚本等待数据库可连接，执行迁移，运行 `bootstrap.py`，最后启动 `pm-host`。
 
-1. **等库**：等 `db` 通过健康检查（外接库时等连接成功）；
-2. **迁移**：套用待执行的 schema 迁移，已是当前版本则 no-op；
-3. **引导**：生成 Host 管理令牌（`/state/host.token`，0600），**首次生成时把令牌与控制台地址一起打印到 stderr 一次**并提示立即保存；已存在则原样保留，重建容器不会让令牌失效；
-4. **启动**：交给 `pm-host` 前台运行。
+> 首次生成的 Host 管理令牌会随控制台地址提示以明文写入 stderr 一次，容器日志可能长期保留该值。请立即安全保存令牌，限制日志访问和保留时间，勿粘贴到聊天或工单。疑似泄露时立即撤销并轮换。保留原 `state` 卷和有效令牌文件时，重启不会再次打印令牌。
 
-**成员令牌不由本机生成**，而是由管理员在 WebUI 发放。控制台地址按下面的顺序取：`PROOFMESH_PUBLIC_URL`（优先）→ `PROOFMESH_ORIGIN` → 由 web 发布的 `PROOFMESH_BIND` + `PROOFMESH_PORT` 推导（`0.0.0.0` / `::` 归一为回环地址，IPv6 加方括号）；端口是范围或由 Docker 临时选择时推导不出，提示在宿主机运行 `docker compose port web 8080` 查看。冷启动后 60 秒内 `/api/health`（携带令牌）与 `/join` 均为 200。上下文目录受权限保护：容器内 `id -u` 为 1000、`host.token` 为 `0600`、状态目录 `0700`，日志不出现令牌内容。`down` / `up` 数据不丢；`down -v` 后重新 bootstrap 成功并重新打印一次。
+请使用 Host 运行用户拥有的私有 Linux 状态卷，确保其父目录可信，文件系统支持目录加锁和同步。有效的 `host.token` 必须由该用户拥有、只含一行非空可打印文本，且是没有其他硬链接的普通文件。启动时会收紧权限，遇到无效文件或符号链接会停止。请核实卷和属主，必要时从可信备份恢复原文件。若写入完成后首启提示丢失，请由管理员从受保护的状态卷取回，勿删除文件重新生成。
 
-> 令牌打印到 Host 容器的 stderr，因此也会留在该容器这一次启动的日志里（`docker compose logs host`）。取走后请按你的日志保留策略处理，不要把它贴到聊天、工单或版本库里。
+控制台地址优先取 `PROOFMESH_PUBLIC_URL`，其次取 `PROOFMESH_ORIGIN`，最后根据 `PROOFMESH_BIND` 和 `PROOFMESH_PORT` 推导。对于端口范围或动态端口，请在宿主机运行 `docker compose port web 8080` 查看实际映射。
 
 ## 快速开始
 
@@ -79,49 +65,82 @@ docker run --rm -p 127.0.0.1:8080:8080 proofmesh-daemon:web-local
 
 ### 使用已有镜像启动完整栈
 
-以下步骤使用栈内的 PostgreSQL 16。先将 `.env.example` 复制为 `.env`，然后在本机填写镜像与数据库配置。
+以下步骤使用栈内的 PostgreSQL 16。首次配置时运行 `cp .env.example .env`，然后在本机填写镜像与数据库配置。
 
 - `POSTGRES_PASSWORD` 设置本地数据库的口令。
 - `PROOFMESH_HOST_IMAGE` 指向可运行的 `daemon-host` 镜像。
 - `PROOFMESH_WEB_IMAGE` 默认取 `ghcr.io/proofmesh-org/proofmesh-daemon:web-latest`；本地构建控制台时改成自己的 tag。
 - `PROOFMESH_BIND` / `PROOFMESH_PORT` 决定 `web` 发布到宿主机的地址与端口（默认 `127.0.0.1:8080`），也决定首启提示里的控制台地址。
 - 有前置 HTTPS 反代时，用 `PROOFMESH_ORIGIN` 设置公开站点的 origin，例如 `https://proofmesh.example`；若希望首启提示显示与邀请链接不同的地址，再设 `PROOFMESH_PUBLIC_URL`。
-- verifier 不在这份配置里：需要验证算力的节点按[用户端 verifier](#用户端-verifier)在各自机器上部署。
+- verifier 不在这份配置里：需要验证算力的节点按[独立验证节点](#独立验证节点verifier)在各自机器上部署。
 
 镜像就绪后，先校验 Compose 配置，再启动。
 
 ```sh
-cp .env.example .env          # 设置 PROOFMESH_ORIGIN（有边缘反代时）、库密码与 Host 镜像
 docker compose config -q
 docker compose up -d
 ```
 
-首次启动时，Host 日志提示管理员接入步骤、控制台地址与 `/state/host.token` 的位置。取一次打印出来的 Host 管理令牌并立即保存，用它进入控制台的 `/admin` 创建团队邀请码并发放成员令牌。默认控制台地址为 `http://127.0.0.1:8080/admin`，通过反代访问时使用公开站点的 `/admin`。
+兼容镜像的默认管理入口为 `http://127.0.0.1:8080/admin`。通过 HTTPS 反代访问时使用公开站点的 `/admin`。管理员使用 Host 管理令牌登录后可发放成员令牌。
 
-当前 CI 检查 Compose 配置、引导脚本与令牌权限、首启提示与控制台镜像。完整栈冷启动仍按下方标准验收。Host 容器的迁移入口由主仓议题跟进。[ProofMesh #396](https://github.com/ProofMesh-org/ProofMesh/issues/396)
+### 外接数据库
 
-## 用户端 verifier
+在 `.env` 设置 `PROOFMESH_DATABASE_URL`，指向已就绪的外部 PostgreSQL。Compose 会先校验整份文件，仍需为本地 `POSTGRES_PASSWORD` 填写独立口令，勿复用外部数据库密码。
 
-验证节点不在服务端栈里，它的部署定义也不在本仓：见 [`ProofMesh-org/proofmesh-client`](https://github.com/ProofMesh-org/proofmesh-client) 的 `deploy/verifier/`——下载其中的 compose，用 `worker enroll` 生成 token 后接入本仓起的 Host。
+```sh
+docker compose config -q
+docker compose up -d --no-deps host web
+```
 
-## 升级与回滚
+`host` 默认依赖 `db`。省略 `--no-deps` 会同时启动本地数据库。上述命令不会停止已运行的本地数据库，也不会把本地数据复制到外部数据库。Host 启动时仍会对连接串指向的数据库执行 schema 迁移。
+
+## 独立验证节点（verifier）
+
+1. 确认目标 v3 HTTPS 站点已启用 GitHub 设备授权、账号绑定与激活流程，并已部署独立草稿服务。仅启动本仓的三服务栈无法提供完整接入条件。
+2. 在自己的设备上按[官方客户端说明](https://github.com/ProofMesh-org/proofmesh-client#独立验证节点verifier)运行安装器，选择菜单 **4**，按提示完成授权、账号绑定与激活。安装器管理草稿服务个人凭据与本机 Compose 配置。
+3. 等待安装器完成 Lean 自检。普通志愿者以 `draft_verifier` 身份参与草稿验证，自检通过不会授予可信签署权限。
+
+已安装 v3 Python 包时，也可运行 `python -m proofmesh_client login --url "$PROOFMESH_URL" --install verifier`，其中 `PROOFMESH_URL` 为目标 HTTPS 站点。安装器通过容器环境变量传入个人凭据，拥有 Docker 管理权限的人可见。请限制对 Docker 和渲染后配置的访问。
+
+环境要求见客户端[兼容矩阵](https://github.com/ProofMesh-org/proofmesh-client/blob/main/docs/COMPATIBILITY.md)。维护者可参考 Engine 的 [deploy/verifier 模板](https://github.com/ProofMesh-org/ProofMesh/tree/dev/deploy/verifier)。
+
+### 从旧版独立 verifier 升级
+
+在更新或移除旧检出目录前，先进入该目录，沿用原 Compose 项目名、环境文件和 `PROOFMESH_VERIFIER_IMAGE` 设置，仅停止旧的独立服务。
+
+```sh
+docker compose -f compose.verifier.yml stop verifier
+```
+
+将旧 `verifier.token` 移到 Git 工作树之外并限制读取权限。已跟踪的文件还需从 Git 索引移除。若令牌曾提交或疑似泄露，立即撤销并轮换，再清理历史副本。确认旧节点已停止后，按上方客户端步骤接入，勿复用旧令牌。
+
+## 更新服务端镜像
+
+使用栈内数据库时更新全部服务。
 
 ```sh
 docker compose pull && docker compose up -d
 ```
 
+外接数据库时只更新 Host 和控制台，继续跳过本地依赖。
+
+```sh
+docker compose pull host web
+docker compose up -d --no-deps host web
+```
+
 ## 成员客户端制品
 
-`install.sh` / `client.pyz` **不烘进镜像**：以目录挂载提供，并通过 `--client-artifacts-dir` 指给 Host。制品版本由 host 与 client 的发布节奏决定。
+Compose 将 `artifacts` 卷只读挂到 Host 的 `/artifacts`，并设置 `PROOFMESH_CLIENT_ARTIFACTS_DIR`。当前 Engine 的 `dev` 分支未读取该路径。挂载空卷不会提供客户端安装包。使用自备镜像时，请单独确认安装包与校验文件可从站点下载。
 
-## healthcheck
+## 健康检查
 
-健康检查内联在 compose 里，带 Bearer 调用 `/api/health`：该端点在开启凭据后需要鉴权，且**不受 drain 门限影响**——排空中的 Host 仍会响应健康检查，编排器据此区分“正在排空”与“已经不可用”。令牌由同一容器的 `/state/host.token` 读取，不跨容器。
+Host 容器从 `/state/host.token` 读取令牌，通过 `wget` 带 Bearer 凭据请求本机 `/api/health`。自备 Host 镜像需包含 `wget`。Web 容器单独检查 `/healthz`，该路径由 Caddy 直接响应，无法判断上游 API 是否可用。
 
 ## 目录结构
 
 ```
-compose.yml            服务端栈：db + host + web（不交付用户端 verifier）
+compose.yml            服务端栈：db + host + web（不含独立草稿服务）
 web/Dockerfile         daemon-web：构建控制台并用 Caddy 托管
 host/Dockerfile        daemon-host：pm-host + 迁移运行时 + worker.pyz
 host/entrypoint.sh     daemon-host 入口：等库 → 迁移 → 引导 → 启动
@@ -130,10 +149,10 @@ tests/                 首启提示、令牌权限与 compose 环境透传的回
 .github/workflows/     compose/bootstrap 校验、控制台镜像构建与发布
 ```
 
-## 验收标准
+## 完整栈验收目标（尚未端到端验证）
 
-1. 空机器填写 `.env` 并准备镜像后运行 `docker compose up -d` → 60 秒内 `/api/health` 200（带令牌）、`/join` 200；
-2. 容器内 `id -u`=1000、`host.token` 为 `0600`、状态目录 `0700`、日志不含令牌内容（首启那一次打印除外）；
-3. `down` / `up` 数据不丢；`down -v` 后重新 bootstrap 成功，`host.token` 重新生成并打印一次（同时给出控制台地址）；
+1. 空机器填写 `.env` 并准备可用镜像后运行 `docker compose up -d` → 60 秒内 `/api/health` 200（带令牌）、`/join` 200；
+2. 容器内 `id -u`=1000、`host.token` 为 `0600`、状态目录 `0700`、首启日志含一次明文令牌，之后启动不再输出；
+3. `down` / `up` 数据不丢；仅在可丢弃的测试环境执行 `down -v`（会删除数据库和凭据等项目卷），再次启动时应生成新令牌并显示首启提示；
 4. `docker compose config --services` 恰为 `db host web`；缺 `POSTGRES_PASSWORD` 时 `docker compose config -q` 必须失败；
 5. 控制台镜像与 host 镜像的多架构产物均可拉起，并通过同一套冒烟。

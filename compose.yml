@@ -1,15 +1,15 @@
 name: proofmesh
 
-# 服务端一键栈：db + host + web 三个服务。用户端 verifier 不随本栈交付。
+# 服务端栈：db + host + web。需要自备兼容的 Host 镜像，见 README。
 #
-#   cp .env.example .env
+#   cp .env.example .env  # 首次配置后填写镜像和数据库口令
 #   docker compose up -d
 #
-# 外接数据库：设置 PROOFMESH_DATABASE_URL，用 `docker compose up -d host web` 跳过 db，
-# 不另设 overlay 文件。
+# 外接数据库时另设 PROOFMESH_DATABASE_URL，保留本地 POSTGRES_PASSWORD 以通过配置校验。
+# 用 `docker compose up -d --no-deps host web` 跳过 db，详见 README。
 #
-# 用户端 verifier 属于另一侧：它的部署定义在 proofmesh-client 的 deploy/verifier/，
-# 本文件不含、也不 include 它。Host 的 state 卷永远不挂给任何其它服务。
+# 默认三服务不含独立草稿服务。志愿者按 README 确认站点支持后，使用 Client v3 安装器菜单 4。
+# state 卷仅挂给 Host，拥有 Docker 管理权限的用户仍可访问。
 
 services:
   db:
@@ -27,7 +27,6 @@ services:
       timeout: 5s
       retries: 10
       start_period: 10s
-    # 外接库时整个服务不参与：`docker compose up -d host web` 即可。
 
   host:
     image: ${PROOFMESH_HOST_IMAGE:?set PROOFMESH_HOST_IMAGE to a daemon-host image tag}
