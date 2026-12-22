@@ -6,10 +6,8 @@ Host administrative credential. The Rust Host reads it from
 
 Everything else is deliberately absent:
 
-* no member roster — member credentials are issued by an administrator in the
-  console and stored in the database as hashes; the Host verifies a bearer by
-  looking its hash up in ``member_tokens``, so a static file would be a second,
-  weaker copy of the same authority;
+* no member roster — the Host manages member credentials in the database;
+  bootstrap only creates the Host administrative credential.
 * no minted verifier token — a verifier is a separate deployment on a separate
   machine; the v3 installer authorizes a draft device and its token never
   lives in this directory.
@@ -177,7 +175,7 @@ def first_run_message(path: Path, token: str, base_url: str | None) -> str:
     else:
         lines.append(f"    控制台地址：{base_url.rstrip('/')}/admin")
     lines.extend([
-        "    启用管理接口（admin-control）后，用该令牌登录控制台，在 /admin 发放成员令牌。",
+        "    启用管理接口（admin-control）后，可用该令牌在 /admin 管理已有成员令牌。",
         "",
     ])
     return "\n".join(lines) + "\n"

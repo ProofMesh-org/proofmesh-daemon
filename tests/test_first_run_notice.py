@@ -4,7 +4,7 @@ Two layers are exercised:
 
 * ``host/bootstrap.py`` directly — a fresh state directory must print the token
   on a line of its own exactly once, together with the save-now hint, the console
-  address and the "issue member tokens in the console" instruction, and must never
+  address and the member-token management guidance, and must never
   claim that the console issues verifier tokens; a second run must be completely
   silent;
 * the real entrypoint with a Compose-rendered ``host`` environment — the console
@@ -88,7 +88,8 @@ class BootstrapNoticeTests(unittest.TestCase):
         self.assertIn("请立即保存，之后不会再次显示", result.stderr)
         self.assertIn("控制台地址：http://127.0.0.1:8181/admin", result.stderr)
         self.assertIn("admin-control", result.stderr)
-        self.assertIn("发放成员令牌", result.stderr)
+        self.assertIn("管理已有成员令牌", result.stderr)
+        self.assertNotIn("发放成员令牌", result.stderr)
         # Client v3 installer option 4 handles draft verifier credentials separately.
         self.assertNotIn("verifier 令牌", result.stderr)
 
@@ -174,10 +175,7 @@ class BootstrapNoticeTests(unittest.TestCase):
         self.assertNotIn("origin.example", result.stderr)
 
 
-@unittest.skipUnless(COMPOSE, "docker compose is required to render the server stack")
-class ComposeRenderedNoticeTests(unittest.TestCase):
-    """The same notice driven by the environment Compose renders for ``host``."""
-
+class EntrypointFixture(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory(prefix="pm-compose-notice-")
         self.addCleanup(directory.cleanup)
@@ -195,22 +193,87 @@ class ComposeRenderedNoticeTests(unittest.TestCase):
             "TEST_PYTHON": sys.executable,
             "TEST_BOOTSTRAP": str(BOOTSTRAP),
         }
-        # Run the real entrypoint without a database or pm-host: the wait and the
-        # migration are stubbed, the credential bootstrap is the real script.
+        # Native migration is stubbed; credential bootstrap remains real.
         self.stub("python", """
 case "$1" in
-    -) cat >/dev/null ;;
-    -m) [[ "$2" == proofmesh.cli && "$3" == db-init ]] ;;
+    -) exec "$TEST_PYTHON" - ;;
     /opt/proofmesh/host/bootstrap.py) shift; exec "$TEST_PYTHON" "$TEST_BOOTSTRAP" "$@" ;;
     *) exit 1 ;;
 esac
 """)
-        self.stub("pm-host", '[[ -n "$PROOFMESH_RUST_HOST_TOKEN" ]]\n')
+        self.stub("pm-host", """
+set -eu
+if [[ $# == 1 && $1 == --migrate ]]; then
+    echo migrate >> "$TEST_CALLS"
+    if [[ ! -e "$TEST_CALLS.once" ]]; then
+        touch "$TEST_CALLS.once"
+        exit "${TEST_STATUS:-0}"
+    fi
+    exit "${TEST_RETRY_STATUS:-0}"
+fi
+echo serve >> "$TEST_CALLS"
+[[ $# == 0 && -n "$PROOFMESH_RUST_HOST_TOKEN" ]]
+[[ "$PROOFMESH_RUST_HOST_TOKEN" == "$(< "$PROOFMESH_STATE_DIR/host.token")" ]]
+""")
+        self.calls = self.root / "calls"
+        self.env["TEST_CALLS"] = str(self.calls)
+        self.host = {"PROOFMESH_DATABASE_URL": "postgresql://fixture.invalid/test"}
 
     def stub(self, name, body):
         path = self.root / name
         path.write_text("#!/usr/bin/env bash\n" + body, encoding="utf-8", newline="\n")
         path.chmod(0o755)
+
+    def run_entrypoint(self, host_env, state):
+        return subprocess.run(
+            ["bash", str(ENTRYPOINT)],
+            env={**self.env, **host_env, "PROOFMESH_STATE_DIR": str(state)},
+            check=True, capture_output=True, encoding="utf-8", timeout=60,
+        )
+
+
+class EntrypointTests(EntrypointFixture):
+    def test_connection_failure_retries_before_bootstrap(self):
+        host = {**self.host, "TEST_STATUS": "3", "PROOFMESH_DB_WAIT_SECONDS": "08.5"}
+        result = self.run_entrypoint(host, self.root / "state")
+        self.assertEqual(self.calls.read_text().splitlines(), ["migrate", "migrate", "serve"])
+        self.assertNotIn(host["PROOFMESH_DATABASE_URL"], result.stderr + result.stdout)
+
+    def test_permanent_error_and_connection_timeout_stop_before_bootstrap(self):
+        for status, wait in ((1, "10"), (2, "10"), (42, "10"), (3, "0"), (3, ".05")):
+            with self.subTest(status=status, wait=wait):
+                self.calls.write_text("")
+                self.calls.with_suffix(".once").unlink(missing_ok=True)
+                host = {**self.host, "TEST_STATUS": str(status), "PROOFMESH_DB_WAIT_SECONDS": wait}
+                state = self.root / "failed-state"
+                with self.assertRaises(subprocess.CalledProcessError) as result:
+                    self.run_entrypoint(host, state)
+                self.assertEqual(result.exception.returncode, status)
+                self.assertEqual(self.calls.read_text().splitlines(), ["migrate"])
+                self.assertFalse((state / "host.token").exists())
+
+    def test_invalid_wait_fails_before_migration(self):
+        for wait in ("-1", "nan", "inf", "SECONDS+10"):
+            with self.subTest(wait=wait), self.assertRaises(subprocess.CalledProcessError):
+                self.run_entrypoint({**self.host, "PROOFMESH_DB_WAIT_SECONDS": wait},
+                                    self.root / "state")
+            self.assertFalse(self.calls.exists())
+
+    def test_partial_token_read_fails_on_first_start_and_rebuild(self):
+        self.stub("cat", "echo partial; exit 1")
+        state = self.root / "entrypoint-state"
+        for attempt in (1, 2):
+            with self.assertRaises(subprocess.CalledProcessError) as result:
+                self.run_entrypoint(self.host, state)
+            token = (state / "host.token").read_text().strip()
+            self.assertEqual(result.exception.stderr.count(token), 2 - attempt)
+            self.assertNotIn("starting pm-host", result.exception.stderr)
+            self.assertEqual(self.calls.read_text().splitlines(), ["migrate"] * attempt)
+
+
+@unittest.skipUnless(COMPOSE, "docker compose is required to render the server stack")
+class ComposeRenderedNoticeTests(EntrypointFixture):
+    """The same notice driven by the environment Compose renders for ``host``."""
 
     def render(self, overrides):
         result = subprocess.run(
@@ -222,13 +285,6 @@ esac
 
     def host_environment(self, overrides):
         return self.render(overrides)["services"]["host"]["environment"]
-
-    def run_entrypoint(self, host_env, state):
-        return subprocess.run(
-            ["bash", str(ENTRYPOINT)],
-            env={**self.env, **host_env, "PROOFMESH_STATE_DIR": str(state)},
-            check=True, capture_output=True, encoding="utf-8", timeout=60,
-        )
 
     def test_compose_passes_the_console_environment_to_host(self):
         host = self.host_environment({
@@ -272,17 +328,15 @@ esac
                 else:
                     self.assertIn("控制台地址：" + expected, stderr)
 
-    def test_entrypoint_stops_if_reading_the_published_token_fails(self):
-        host = self.host_environment({})
-        state = self.root / "entrypoint-state"
-        run_bootstrap(state)
-        self.stub("pm-host", 'touch "$PROOFMESH_STATE_DIR/started"')
-        # A partial read must fail even if the empty-token guard would pass.
-        self.stub("cat", 'if [[ $# == 0 ]]; then exec /bin/cat; fi\necho partial\nexit 1')
-        with self.assertRaises(subprocess.CalledProcessError) as result:
-            self.run_entrypoint(host, state)
-        self.assertFalse((state / "started").exists())
-        self.assertNotIn("starting pm-host", result.exception.stderr)
+    def test_compose_defaults_and_overrides_for_native_host(self):
+        defaults = self.host_environment({})
+        self.assertEqual(defaults["PROOFMESH_DB_WAIT_SECONDS"], "60")
+        self.assertEqual(defaults["PROOFMESH_RUST_CLIENT_ARTIFACTS"], "false")
+        overrides = {"PROOFMESH_DB_WAIT_SECONDS": "12.5",
+                     "PROOFMESH_RUST_CLIENT_ARTIFACTS": "true"}
+        configured = self.host_environment(overrides)
+        for key, value in overrides.items():
+            self.assertEqual(configured[key], value)
 
     def test_admin_routes_require_explicit_opt_in(self):
         key = "PROOFMESH_RUST_ROUTES"
