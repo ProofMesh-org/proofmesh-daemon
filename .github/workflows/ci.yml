@@ -14,142 +14,40 @@ permissions:
 jobs:
   compose:
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: 忽略本地引导文件和旧版 verifier 凭据
-        run: |
-          for path in verifier.token legacy/verifier.token state/host.token state/.host.token.tmp state/.host.token.example.tmp; do
-            git check-ignore -q --no-index -- "$path"
-          done
-      - name: 服务端栈恰为 db + host + web
-        run: |
-          cp .env.example .env
-          sed -i 's/^POSTGRES_PASSWORD=$/POSTGRES_PASSWORD=ci-only/' .env
-          sed -i 's|^PROOFMESH_HOST_IMAGE=$|PROOFMESH_HOST_IMAGE=example.invalid/host:ci|' .env
-          docker compose config -q
-          services="$(docker compose config --services | sort | tr '\n' ' ')"
-          test "$services" = "db host web " || {
-            echo "unexpected services: $services"; exit 1; }
-          docker compose config --format json > /tmp/resolved.json
-          python3 - /tmp/resolved.json <<'PY'
-          import json, sys
-          from pathlib import PurePosixPath
-          doc = json.load(open(sys.argv[1]))
-          services = doc["services"]
-          assert set(services) == {"db", "host", "web"}, sorted(services)
-          # Host 私有 state 卷只能出现在 host 里，且必须是 /state
-          mounted = {
-              name: [v for v in svc.get("volumes", []) if v.get("source") == "state"]
-              for name, svc in services.items()
-          }
-          assert [v["target"] for v in mounted["host"]] == ["/state"], mounted["host"]
-          for name in ("db", "web"):
-              assert not mounted[name], f"{name} must not mount the Host state volume"
-          # 检查旧版 verifier 设置与参与者凭据，保留 Host 对独立验证服务的配置能力。
-          forbidden_env = {
-              "PROOFMESH_IMAGE_TIER", "PROOFMESH_VERIFIER_IMAGE",
-              "PROOFMESH_VERIFIER_TOKEN_FILE", "PROOFMESH_VERIFIER_TOKEN",
-              "PM_VERIFY_WORKER_TOKEN", "PM_DRAFT_PAT", "PROOFMESH_RUST_HOST_TOKEN",
-              "PROOFMESH_TOKEN", "PROOFMESH_RUST_MEMBER_TOKENS",
-          }
-          for name, service in services.items():
-              for volume in service.get("volumes", []):
-                  for key in ("source", "target"):
-                      path = PurePosixPath(volume.get(key, ""))
-                      assert path.name not in {"verifier.token", "host.token", "tokens.json"}, name
-                      assert str(path) != "/run/proofmesh/token", name
-              unexpected = forbidden_env.intersection(service.get("environment", {}))
-              assert not unexpected, (name, sorted(unexpected))
-          probe = services["host"]["healthcheck"]["test"]
-          assert probe == ["CMD", "python", "/opt/proofmesh/host/healthcheck.py"]
-          # 首启提示的控制台地址来自 compose 透传的发布地址/绑定/端口
-          env = services["host"]["environment"]
-          assert env["PROOFMESH_PUBLIC_URL"] == "", env["PROOFMESH_PUBLIC_URL"]
-          assert env["PROOFMESH_BIND"] == "127.0.0.1", env["PROOFMESH_BIND"]
-          assert env["PROOFMESH_PORT"] == "8080", env["PROOFMESH_PORT"]
-          web_port = services["web"]["ports"][0]
-          assert web_port["host_ip"] == "127.0.0.1", web_port
-          assert str(web_port["published"]) == "8080", web_port
-          assert int(web_port["target"]) == 8080, web_port
-          print("default stack: db host web; state is host-private")
-          PY
-      - name: 分别检查数据库口令和 Host 镜像的必填约束
-        run: |
-          cp .env.example .env
-          if PROOFMESH_HOST_IMAGE=example.invalid/host:ci docker compose config -q 2>/dev/null; then
-            echo "compose must refuse to render without POSTGRES_PASSWORD"; exit 1
-          fi
-          if POSTGRES_PASSWORD=ci-only docker compose config -q 2>/dev/null; then
-            echo "compose must refuse to render without PROOFMESH_HOST_IMAGE"; exit 1
-          fi
-      - name: entrypoint 与 bootstrap 静态检查
-        run: |
-          bash -n host/entrypoint.sh
-          python3 -m py_compile host/bootstrap.py host/healthcheck.py tests/smoke_stack.py
-      - name: 原生迁移、首次启动提示与健康检查
-        run: |
-          python3 tests/test_first_run_notice.py
-          python3 tests/test_healthcheck.py
-
-  bootstrap:
-    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: 只产出 host.token（0600）、幂等、首启打印一次
+      - name: 忽略本地引导文件和旧版 verifier 凭据
         run: |
-          state="$(mktemp -d)"
-          err1="$(mktemp)"
-          err2="$(mktemp)"
-
-          # 环境推导：默认无 PROOFMESH_* 时，独立 Host 回落到 127.0.0.1:8788。
-          unset PROOFMESH_PUBLIC_URL PROOFMESH_ORIGIN PROOFMESH_BIND PROOFMESH_PORT
-
-          # umask 022：即使调用方宽松，产物也必须是 0600
-          ( umask 022; python host/bootstrap.py --state-dir "$state" 2>"$err1" )
-          test "$(stat -c '%a' "$state")" = "700" || { echo "state dir must be 0700"; exit 1; }
-          test "$(stat -c '%a' "$state/host.token")" = "600" || { echo "host.token must be 0600"; exit 1; }
-          produced="$(ls -A "$state" | sort | tr '\n' ' ')"
-          test "$produced" = "host.token " || { echo "unexpected artefacts: $produced"; exit 1; }
-
-          # 名册与自动铸造的 verifier 令牌必须彻底消失
-          for f in verifier.token tokens.json; do
-            if [ -e "$state/$f" ]; then echo "bootstrap must not create $f"; exit 1; fi
+          for path in verifier.token legacy/verifier.token state/host.token state/.host.token.tmp state/.host.token.example.tmp; do
+            git check-ignore -q --no-index -- "$path"
           done
+      - name: entrypoint、bootstrap 与测试静态检查
+        run: |
+          bash -n host/entrypoint.sh
+          python3 -m py_compile host/bootstrap.py host/healthcheck.py tests/*.py
+      # Runs every tests/test_*.py file: first-run/restart, permissions,
+      # credential-leak paths and the static/rendered Compose contracts.
+      - name: 全部单元测试与 Compose 契约（unittest discover）
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
 
-          first="$(sha256sum "$state/host.token")"
-          ( umask 022; python host/bootstrap.py --state-dir "$state" 2>"$err2" )
-          second="$(sha256sum "$state/host.token")"
-          test "$first" = "$second" || { echo "second run changed host.token"; exit 1; }
-          produced="$(ls -A "$state" | sort | tr '\n' ' ')"
-          test "$produced" = "host.token " || { echo "unexpected artefacts after rerun: $produced"; exit 1; }
-
-          # 首次启动的 stderr 里令牌恰好出现一次，并带保存提示；第二次一次都不出现。
-          # 令牌只进变量做计数与比对，不写进任何日志或断言消息。
-          token="$(cat "$state/host.token")"
-          count1="$(grep -F -c -x -- "$token" "$err1" || true)"
-          test "$count1" = "1" || { echo "first run printed the token $count1 times, expected 1"; exit 1; }
-          grep -q '请立即保存' "$err1" || { echo "first run is missing the save-now notice"; exit 1; }
-          grep -q '控制台地址：http://127.0.0.1:8788/admin' "$err1" || {
-            echo "first run is missing the console address"; exit 1; }
-          grep -q '管理已有成员令牌' "$err1" || {
-            echo "first run is missing the member-token management guidance"; exit 1; }
-          # 独立草稿节点由 Client v3 在用户设备上授权
-          if grep -q 'verifier 令牌' "$err1"; then
-            echo "first run must not claim the console issues verifier tokens"; exit 1
-          fi
-          if grep -F -q -- "$token" "$err2"; then
-            echo "second run printed the token again"; exit 1
-          fi
-          if grep -q '请立即保存' "$err2"; then
-            echo "second run repeated the first-run notice"; exit 1
-          fi
-          test ! -s "$err2" || { echo "second run must stay completely silent"; exit 1; }
-          echo "bootstrap: host.token only, 0600, printed once"
-      - name: 权限回归（umask 022 下创建即 0600、失败无临时残留）
-        run: python tests/test_bootstrap_permissions.py
+  bootstrap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      # Same discovery as the compose job, on Python 3.11: every test_*.py file
+      # runs instead of a hardcoded list (the inline bootstrap bash smoke was
+      # removed once its assertions were covered by test_first_run_notice.py
+      # and test_bootstrap_permissions.py).
+      - name: 全部单元测试与 Compose 契约（unittest discover）
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
 
   image:
     name: stack (${{ matrix.arch }})
@@ -190,11 +88,20 @@ jobs:
           docker run -d --rm --name daemon-ci -p 127.0.0.1:18080:8080 \
             -e PROOFMESH_UPSTREAM=127.0.0.1:9 proofmesh-daemon:ci
           trap 'docker rm -f daemon-ci >/dev/null 2>&1 || true' EXIT
-          for attempt in $(seq 1 20); do
+          # Bounded readiness wait: a cold arm64 runner may need more than 20s.
+          # The final assertion still fails the job if the loop times out.
+          deadline=$((SECONDS + 60))
+          code=""
+          while [ "$SECONDS" -lt "$deadline" ]; do
             code="$(curl -s -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/healthz || true)"
-            [ "$code" = "200" ] && break
+            if [ "$code" = "200" ]; then
+              break
+            fi
             sleep 1
           done
+          if [ "$code" != "200" ]; then
+            echo "console /healthz did not become ready within 60s; last HTTP code: '${code}'" >&2
+          fi
           test "$code" = "200"
           test "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/)" = "200"
           test "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/deep/route)" = "200"
