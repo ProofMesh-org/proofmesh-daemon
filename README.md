@@ -48,6 +48,12 @@ Host 的主构建上下文为 Engine，命名上下文 `daemon` 提供入口和�
 
 Daemon CI 在原生 AMD64 和 ARM64 运行器上构建两个镜像并执行[完整栈测试](#完整栈测试)，不推送镜像。Console image 工作流单独发布控制台镜像。
 
+### 固定控制台镜像
+
+每次发布的标签为 `web-<Web 完整提交>-daemon-<Daemon 完整提交>-r<run_id>-<run_attempt>`。即使 Web 源码相同，也能区分打包配置变更和同一提交的重新发布。`web-latest` 和 `web-<Web 短提交>` 仍可用，后续发布可能更新这两个别名。
+
+部署前从该次工作流的 `web-image-<run_attempt>` 制品中保存 `web-image.json`，其中记录了两个提交、Web 版本、发布标签、各架构摘要和多架构索引摘要。将 `image` 字段的完整值写入 `.env` 的 `PROOFMESH_WEB_IMAGE`，也可直接复制工作流摘要中的 `PROOFMESH_WEB_IMAGE=ghcr.io/proofmesh-org/proofmesh-daemon@sha256:…` 一行。该引用适用于 AMD64 和 ARM64。回退控制台时恢复上一次保存的引用，再按[更新服务端镜像](#更新服务端镜像)的步骤更新 Web 服务。
+
 ## 凭据边界
 
 - **Host 管理令牌**保存在 `/state/host.token`（`0600`），状态目录权限为 `0700`。Compose 仅将 `state` 卷挂给 Host。宿主机管理员和拥有 Docker 管理权限的人员仍可读取卷或容器日志。
