@@ -339,11 +339,23 @@ class ComposeRenderedNoticeTests(EntrypointFixture):
             self.assertEqual(configured[key], value)
 
     def test_admin_routes_require_explicit_opt_in(self):
-        key = "PROOFMESH_RUST_ROUTES"
-        defaults = [route.strip() for route in self.host_environment({})[key].split(",")]
+        key = "PROOFMESH_CAPABILITIES"
+        default_value = self.host_environment({})[key]
+        self.assertEqual(default_value, "core")
+        defaults = [item.strip() for item in default_value.split(",")]
         self.assertTrue({"admin", "admin-control"}.isdisjoint(defaults))
-        routes = ",".join([*defaults, "admin-control"])
-        self.assertEqual(self.host_environment({key: routes})[key], routes)
+        capabilities = ",".join([*defaults, "admin-control"])
+        configured = self.host_environment({key: capabilities})[key]
+        self.assertEqual(configured, capabilities)
+        self.assertIn("admin-control", configured.split(","))
+
+    def test_retired_rust_routes_key_is_not_forwarded(self):
+        legacy = "PROOFMESH_RUST_ROUTES"
+        self.assertNotIn(legacy, (ROOT / "compose.yml").read_text(encoding="utf-8"))
+        self.assertNotIn(legacy, (ROOT / ".env.example").read_text(encoding="utf-8"))
+        host = self.host_environment({legacy: "health,admin-control"})
+        self.assertNotIn(legacy, host)
+        self.assertEqual(host["PROOFMESH_CAPABILITIES"], "core")
 
     def test_external_database_url_reaches_host_only(self):
         url = "postgresql://example.invalid/proofmesh"

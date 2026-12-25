@@ -42,7 +42,8 @@ services:
       # 控制面只监听容器网络，TLS 与对外域名由 web/边缘处理。
       PROOFMESH_RUST_BIND: 0.0.0.0:8788
       PROOFMESH_RUST_ALLOW_PUBLIC_BIND: "1"
-      PROOFMESH_RUST_ROUTES: ${PROOFMESH_RUST_ROUTES:-health,runtime,live,tiers,notices,tasks,metrics,mcp,planner}
+      # 默认 core 预设（9 组核心路由）；admin-control 等管理能力需显式叠加。
+      PROOFMESH_CAPABILITIES: ${PROOFMESH_CAPABILITIES:-core}
       # 当前 Web 只托管控制台。仅在站点实际提供客户端安装包后开启。
       PROOFMESH_RUST_CLIENT_ARTIFACTS: ${PROOFMESH_RUST_CLIENT_ARTIFACTS:-false}
       PROOFMESH_ORIGIN: ${PROOFMESH_ORIGIN:-}

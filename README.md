@@ -98,9 +98,11 @@ docker compose up -d --wait
 
 **管理已有成员令牌**需要显式启用 `admin-control`，默认关闭。Engine 4 的 `/api/admin/tokens` 支持查询，相关子路由可撤销令牌或调整信任状态。启用该路由组不会提供成员令牌签发功能。请先限制管理接口的访问范围，再按以下步骤启用。
 
-1. 在 `.env` 的 `PROOFMESH_RUST_ROUTES` 列表中追加 `admin-control`，保留原有路由。首次设置可参考 `.env.example`。若镜像已设置更高优先级的 `PROOFMESH_CAPABILITIES`，请修改该列表。
-2. 若原值为 `none`，请用所需的完整列表替换它。`none` 只能单独使用。保留健康检查所需的 `health`。
+1. 在 `.env` 的 `PROOFMESH_CAPABILITIES` 中叠加 `admin-control`：该键默认 `core`（含 `health`、`runtime` 等 9 组核心路由，不含管理路由），改为 `core,admin-control` 即可保留核心能力并开启管理路由。首次设置可参考 `.env.example`。
+2. 若原值为 `none`，请用所需的能力组合（如 `core,admin-control`）整体替换。`none` 只能单独使用，表示关闭全部路由组，不能与 `core` 或其他能力混写。自定义逗号列表时须保留健康检查所需的 `health`（使用 `core` 即已包含）。
 3. 使用下方对应数据库的更新命令重建 Host 容器。详见 [Engine 路由配置](https://github.com/ProofMesh-org/ProofMesh/blob/dev/docs/HOST_CONFIG_REFERENCE.md)。
+
+从旧版 `.env.example` 升级时，请删除 `.env` 中已退役的 `PROOFMESH_RUST_ROUTES`（Compose 已不再透传该变量），并把其中仍需保留的路由组合统一迁移到 `PROOFMESH_CAPABILITIES`；否则旧的自定义路由不会继续生效，Host 将使用默认 `core`。
 
 ### 外接数据库
 
