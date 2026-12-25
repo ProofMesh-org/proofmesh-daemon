@@ -29,16 +29,19 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
           path: daemon
+          persist-credentials: false
 
       - uses: actions/checkout@v4
         with:
           repository: ProofMesh-org/proofmesh-web
           ref: dev
           path: web-src
+          persist-credentials: false
 
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3

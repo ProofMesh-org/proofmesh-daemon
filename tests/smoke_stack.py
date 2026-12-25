@@ -81,9 +81,9 @@ def main():
     base = ["docker", "compose", "--env-file", "/dev/null",
             "-f", str(ROOT / "compose.yml"), "-p", project]
 
-    def compose(label, *args, timeout=15, stdin=None):
+    def run(label, args, timeout=15, stdin=None):
         try:
-            result = subprocess.run([*base, *args], cwd=ROOT, env=env, input=stdin,
+            result = subprocess.run(args, cwd=ROOT, env=env, input=stdin,
                                     capture_output=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             raise SmokeError(f"{label} timed out after {timeout}s") from None
@@ -91,6 +91,65 @@ def main():
             raise SmokeError(f"{label} failed ({type(exc).__name__})") from None
         require(result.returncode == 0, f"{label} failed (exit {result.returncode})")
         return result
+
+    def compose(label, *args, timeout=15, stdin=None):
+        return run(label, [*base, *args], timeout=timeout, stdin=stdin)
+
+    def inspect_service(service):
+        raw_id = compose(f"{service} container id", "ps", "-q", service).stdout.strip()
+        require(re.fullmatch(rb"[0-9a-f]{12,64}", raw_id) is not None,
+                f"expected exactly one running container for {service}")
+        raw = run(f"inspect {service}", ["docker", "inspect", raw_id.decode("ascii")]).stdout
+        try:
+            records = json.loads(raw)
+        except ValueError:
+            raise SmokeError(f"could not parse inspect output for {service}") from None
+        require(isinstance(records, list) and len(records) == 1,
+                f"inspect did not return exactly one container for {service}")
+        return records[0], raw
+
+    def check_runtime_isolation(token):
+        """Inspect running containers without ever echoing their configuration."""
+        state_volume = f"{project}_state"
+        artifacts_volume = f"{project}_artifacts"
+        records = {}
+        for service in ("host", "web", "db"):
+            record, raw = inspect_service(service)
+            records[service] = record
+            # Covers Config.Env, Config.Cmd/Entrypoint, State.Health.Log and
+            # every other field in one place; the token value stays out of
+            # assertion messages.
+            require(token not in raw, f"Host token leaked into inspect output for {service}")
+        host = records["host"]
+        environment = (host.get("Config") or {}).get("Env") or []
+        require(not any(isinstance(entry, str) and
+                        entry.split("=", 1)[0] == "PROOFMESH_RUST_HOST_TOKEN"
+                        for entry in environment),
+                "Host container configuration must not carry the token environment variable")
+        health = ((host.get("State") or {}).get("Health") or {})
+        require(health.get("Status") == "healthy", "Host container is not healthy")
+        mounts = {
+            service: {mount.get("Destination"): mount
+                      for mount in (records[service].get("Mounts") or [])}
+            for service in records
+        }
+        state = mounts["host"].get("/state")
+        require(state is not None and state.get("Type") == "volume" and
+                state.get("Name") == state_volume,
+                "Host must mount the project state volume at /state")
+        artifacts = mounts["host"].get("/artifacts")
+        require(artifacts is not None and artifacts.get("Type") == "volume" and
+                artifacts.get("Name") == artifacts_volume and
+                artifacts.get("RW") is False,
+                "Host must mount the artifacts volume read-only at /artifacts")
+        for service in ("web", "db"):
+            for mount in mounts[service].values():
+                require(mount.get("Destination") != "/state" and
+                        mount.get("Name") != state_volume,
+                        f"{service} must not mount the Host state volume")
+                require(mount.get("Destination") != "/artifacts" and
+                        mount.get("Name") != artifacts_volume,
+                        f"{service} must not mount the artifacts volume")
 
     def host(*args, timeout=15):
         return compose(f"host {args[0]}", "exec", "-T", "host", *args, timeout=timeout).stdout
@@ -120,6 +179,7 @@ def main():
         require(output.count(token) == expected, f"expected {expected} Host token disclosures")
         require(output.count("已生成 Host 管理令牌".encode()) == expected,
                 f"expected {expected} first-run notices")
+        check_runtime_isolation(token)
         host("pm-host", "--check-migrations", timeout=30)
         check_web(int(port), token.decode("ascii"))
         return token
