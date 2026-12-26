@@ -116,7 +116,7 @@ jobs:
           build-args: |
             DAEMON_VERSION=${{ github.sha }}
             WEB_VERSION=${{ needs.plan.outputs.version }}
-            WEB_COMMIT=${{ needs.plan.outputs.commit }}
+            WEB_COMMIT=${{ needs.plan.outputs.full_commit }}
           cache-from: type=gha,scope=console-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=console-${{ matrix.arch }}
 

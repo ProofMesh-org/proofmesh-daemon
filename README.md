@@ -28,13 +28,17 @@ ProofMesh 的**服务端打包与部署**仓：镜像、compose 编排、entrypo
 
 ## 镜像
 
-在本仓旁准备 [Engine](https://github.com/ProofMesh-org/ProofMesh/tree/42f7ba38ac8bab770290655664d4553bd2bb08de) 和 [Web](https://github.com/ProofMesh-org/proofmesh-web/tree/0b148b2ee09fb49943c45d24f083edba29065155) 两个源码目录。下方示例与 `release-pins.json` 及 CI 使用相同的固定提交。已有检出目录时，确认版本即可。所有构建命令在 daemon 仓库根目录执行。
+在本仓旁准备 [Engine](https://github.com/ProofMesh-org/ProofMesh) 和 [Web](https://github.com/ProofMesh-org/proofmesh-web) 两个源码目录。以下命令使用 `jq` 从 `release-pins.json` 读取与 CI 相同的固定提交，无需手工抄写 SHA。已有检出目录时跳过对应的 clone，先保存自己的改动，再切换到清单中的版本。所有构建命令在 daemon 仓库根目录执行。
 
 ```sh
-git clone --filter=blob:none --branch main --single-branch https://github.com/ProofMesh-org/ProofMesh.git ../ProofMesh
-git -C ../ProofMesh switch --detach 42f7ba38ac8bab770290655664d4553bd2bb08de
-git clone --filter=blob:none --branch main --single-branch https://github.com/ProofMesh-org/proofmesh-web.git ../proofmesh-web
-git -C ../proofmesh-web switch --detach 0b148b2ee09fb49943c45d24f083edba29065155
+engine_commit="$(jq -er '.engine_commit' release-pins.json)"
+web_commit="$(jq -er '.web_commit' release-pins.json)"
+git clone --filter=blob:none https://github.com/ProofMesh-org/ProofMesh.git ../ProofMesh
+git -C ../ProofMesh fetch origin "$engine_commit"
+git -C ../ProofMesh switch --detach "$engine_commit"
+git clone --filter=blob:none https://github.com/ProofMesh-org/proofmesh-web.git ../proofmesh-web
+git -C ../proofmesh-web fetch origin "$web_commit"
+git -C ../proofmesh-web switch --detach "$web_commit"
 
 docker buildx build --load -f host/Dockerfile --build-context daemon=. \
   --build-arg ENGINE_COMMIT="$(git -C ../ProofMesh rev-parse HEAD)" \
@@ -46,13 +50,13 @@ docker buildx build --load -f web/Dockerfile \
 
 Host 的主构建上下文为 Engine，命名上下文 `daemon` 提供入口和探针。Rust 编译时嵌入 PostgreSQL 迁移清单。运行镜像保留 Python 标准库用于启动、引导和健康检查。验证节点由参与者单独安装。
 
-Daemon CI 在原生 AMD64 和 ARM64 运行器上构建两个镜像并执行[完整栈测试](#完整栈测试)，不推送镜像。Console image 工作流单独发布控制台镜像。
+Daemon CI 在原生 AMD64 和 ARM64 运行器上构建配套镜像，执行[完整栈测试](#完整栈测试)及 v4.2.1 已有 PostgreSQL 16 数据卷的迁移回归，不推送镜像。Console image 工作流单独发布控制台镜像。
 
 ### 固定控制台镜像
 
 每次发布的标签为 `web-<Web 完整提交>-daemon-<Daemon 完整提交>-r<run_id>-<run_attempt>`。即使 Web 源码相同，也能区分打包配置变更和同一提交的重新发布。`web-latest` 和 `web-<Web 短提交>` 仍可用，后续发布可能更新这两个别名。
 
-部署前从该次工作流的 `web-image-<run_attempt>` 制品中保存 `web-image.json`，其中记录了两个提交、Web 版本、发布标签、各架构摘要和多架构索引摘要。将 `image` 字段的完整值写入 `.env` 的 `PROOFMESH_WEB_IMAGE`，也可直接复制工作流摘要中的 `PROOFMESH_WEB_IMAGE=ghcr.io/proofmesh-org/proofmesh-daemon@sha256:…` 一行。该引用适用于 AMD64 和 ARM64。回退控制台时恢复上一次保存的引用，再按[更新服务端镜像](#更新服务端镜像)的步骤更新 Web 服务。
+部署前从该次工作流的 `web-image-<run_attempt>` 制品中保存 `web-image.json`，其中记录了两个提交、Web 版本、发布标签、各架构摘要和多架构索引摘要。将 `image` 字段的完整值写入 `.env` 的 `PROOFMESH_WEB_IMAGE`，也可直接复制工作流摘要中的 `PROOFMESH_WEB_IMAGE=ghcr.io/proofmesh-org/proofmesh-daemon@sha256:…` 一行。该引用适用于 AMD64 和 ARM64。先确认制品中的 `web_commit` 等于本仓 `release-pins.json` 的 `web_commit`，并选择同一清单中的 Engine 镜像；完整栈不应使用随发布移动的 `web-latest`。回退控制台时恢复上一次保存的引用，再按[更新服务端镜像](#更新服务端镜像)的步骤更新 Web 服务。
 
 ## 凭据边界
 
@@ -89,16 +93,19 @@ docker run --rm -p 127.0.0.1:8080:8080 proofmesh-daemon:web-local
 
 - `POSTGRES_PASSWORD` 设置本地数据库的口令。默认连接串直接引用此值，可用 `openssl rand -hex 32` 生成。
 - `PROOFMESH_HOST_IMAGE` 指向 Host 镜像，本地示例使用 `proofmesh-daemon:host-local`。
-- `PROOFMESH_WEB_IMAGE` 默认取 `ghcr.io/proofmesh-org/proofmesh-daemon:web-latest`；本地示例改为 `proofmesh-daemon:web-local`。
+- `PROOFMESH_WEB_IMAGE` 必填。本地示例使用 `proofmesh-daemon:web-local`；远程镜像填写上文经核对的多架构摘要。
 - `PROOFMESH_BIND` / `PROOFMESH_PORT` 决定 `web` 发布到宿主机的地址与端口（默认 `127.0.0.1:8080`），也决定首启提示里的控制台地址。
 - 有前置 HTTPS 反代时，用 `PROOFMESH_ORIGIN` 设置公开站点的 origin，例如 `https://proofmesh.example`；若希望首启提示显示与邀请链接不同的地址，再设 `PROOFMESH_PUBLIC_URL`。
 - verifier 不在这份配置里：需要验证算力的节点按[独立验证节点](#独立验证节点verifier)在各自机器上部署。
 
-镜像就绪后，先校验 Compose 配置，再启动。
+镜像就绪后，先核对两个本地镜像的来源提交与清单一致（远程摘要先执行 `docker compose pull host web`）。下面的命令只读取镜像标签，不输出数据库或令牌配置。此检查也适用于升级前。
 
 ```sh
-docker compose config -q
-docker compose up -d --wait
+engine_image="$(docker compose config --images host)"
+web_image="$(docker compose config --images web)"
+test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$engine_image")" = "$(jq -er '.engine_commit' release-pins.json)" &&
+  test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$web_image")" = "$(jq -er '.web_commit' release-pins.json)" &&
+  docker compose config -q && docker compose up -d --wait
 ```
 
 管理页面默认位于 `http://127.0.0.1:8080/admin`。通过 HTTPS 反代访问时使用公开站点的 `/admin`。
@@ -144,7 +151,7 @@ docker compose -f compose.verifier.yml stop verifier
 
 本地构建的镜像需先按上面的命令重新构建，然后执行对应的 `up` 命令，跳过 `pull`。以下示例用于从镜像仓库更新。
 
-使用栈内数据库时更新全部服务。
+先保存数据库与 Host 私有 `state` 卷的备份，并按首次启动中的镜像来源检查确认 Host 与 Web 匹配新的清单。使用栈内数据库时更新全部服务。
 
 ```sh
 docker compose pull && docker compose up -d
@@ -191,5 +198,7 @@ python3 tests/smoke_stack.py
 ```
 
 脚本为测试生成随机项目名和数据库口令，只在本机回环地址发布临时端口。它忽略部署用的 `.env` 及外接数据库连接串，按需拉取 `postgres:16`。先从空卷启动，再保留卷重建三个容器。两轮都会检查 Host 的 UID 与文件权限、`pm-host --check-migrations`、控制台 `/join` 和 `/healthz`、经 Web 代理的 `/api/health` 未认证 401 和认证 200。重建后验证数据库标记和管理令牌不变，首启提示不重复。
+
+CI 额外构建 `tests/fixtures/upgrade-v4.2.1.json` 固定的旧版 Host/Web 镜像，并给测试传入 `PROOFMESH_UPGRADE_FROM_HOST_IMAGE`、`PROOFMESH_UPGRADE_FROM_WEB_IMAGE` 和从目标 Engine 迁移清单得出的 `PROOFMESH_EXPECTED_SCHEMA`。测试先启动旧版栈，再保留原 PG16 与 state 卷切换到清单中的目标镜像，核对迁移版本、真实任务记录、原有令牌及目标 `/api/runtime` 的提交，再重建一次确认幂等。两种架构都执行这条路径。
 
 脚本结束时删除该测试项目和其卷。请勿对保存真实数据的部署运行 `docker compose down -v`。

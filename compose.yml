@@ -62,7 +62,7 @@ services:
       start_period: 60s
 
   web:
-    image: ${PROOFMESH_WEB_IMAGE:-ghcr.io/proofmesh-org/proofmesh-daemon:web-latest}
+    image: ${PROOFMESH_WEB_IMAGE:?set PROOFMESH_WEB_IMAGE to the matching console image}
     restart: unless-stopped
     depends_on:
       - host

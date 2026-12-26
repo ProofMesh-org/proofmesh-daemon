@@ -7,7 +7,7 @@
 #
 #   docker buildx build \
 #     --file web/Dockerfile \
-#     --build-arg WEB_COMMIT="$(git -C ../proofmesh-web rev-parse --short=12 HEAD)" \
+#     --build-arg WEB_COMMIT="$(git -C ../proofmesh-web rev-parse HEAD)" \
 #     --build-arg WEB_VERSION="0.0.0-local" \
 #     --tag proofmesh-daemon:web-local \
 #     ../proofmesh-web
