@@ -113,6 +113,31 @@ class ReleasePinsAndWorkflowHardeningTests(unittest.TestCase):
         self.assertIn('native_digests: {"linux/amd64": $amd64, "linux/arm64": $arm64}', workflow)
         self.assertIn("path: ${{ runner.temp }}/web-image.json", workflow)
 
+    def test_complete_stack_requires_explicit_matched_image_pair(self):
+        compose = COMPOSE_FILE.read_text(encoding="utf-8")
+        example = ENV_EXAMPLE.read_text(encoding="utf-8")
+        for variable in ("PROOFMESH_HOST_IMAGE", "PROOFMESH_WEB_IMAGE"):
+            self.assertIn("${" + variable + ":?", compose)
+            self.assertRegex(example, rf"(?m)^{variable}=$")
+        self.assertNotIn("web-latest", compose)
+        images = (WORKFLOWS_DIR / "images.yml").read_text(encoding="utf-8")
+        self.assertIn("WEB_COMMIT=${{ needs.plan.outputs.full_commit }}", images)
+
+    def test_ci_builds_old_pinned_images_and_runs_upgrade_smoke(self):
+        baseline = json.loads((ROOT / "tests/fixtures/upgrade-v4.2.1.json").read_text())
+        self.assertEqual(baseline["version"], "4.2.1")
+        self.assertEqual(baseline["schema_version"], 32)
+        for key in ("engine_commit", "web_commit"):
+            self.assertRegex(baseline[key], SHA40_RE)
+        ci = (WORKFLOWS_DIR / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("tests/fixtures/upgrade-v4.2.1.json", ci)
+        self.assertIn("ref: ${{ steps.pins.outputs.old_engine }}", ci)
+        self.assertIn("ref: ${{ steps.pins.outputs.old_web }}", ci)
+        self.assertIn("PROOFMESH_UPGRADE_FROM_HOST_IMAGE: proofmesh-daemon:host-upgrade-from", ci)
+        self.assertIn("PROOFMESH_UPGRADE_FROM_WEB_IMAGE: proofmesh-daemon:web-upgrade-from", ci)
+        self.assertIn("engine-src/proofmesh/schema/sql/manifest.json", ci)
+        self.assertEqual(ci.count("python3 daemon/tests/smoke_stack.py"), 2)
+
     def test_cargo_invocations_enforce_locked_everywhere(self):
         targets = [HOST_DOCKERFILE, *sorted(WORKFLOWS_DIR.glob("*.yml"))]
         cargo_cmd_re = re.compile(
@@ -153,10 +178,17 @@ class ReleasePinsAndWorkflowHardeningTests(unittest.TestCase):
         self.assertIn("cargo build --locked --release -p pm-host", host_dockerfile)
 
     def test_readme_aligned_with_release_pins_and_capabilities(self):
-        pins = json.loads(RELEASE_PINS.read_text(encoding="utf-8"))
         readme = README_FILE.read_text(encoding="utf-8")
-        self.assertIn(pins["engine_commit"], readme)
-        self.assertIn(pins["web_commit"], readme)
+        # README must use the same source of truth as CI, even after the
+        # release bot changes only release-pins.json.
+        for variable, key, checkout in (
+            ("engine_commit", "engine_commit", "../ProofMesh"),
+            ("web_commit", "web_commit", "../proofmesh-web"),
+        ):
+            self.assertIn(f"{variable}=\"$(jq -er '.{key}' release-pins.json)\"", readme)
+            self.assertIn(f'git -C {checkout} switch --detach "${variable}"', readme)
+            self.assertIn(f'git -C {checkout} rev-parse HEAD', readme)
+        self.assertNotRegex(readme, r"(?m)^git .*switch --detach [0-9a-f]{40}$")
         self.assertNotIn(STALE_ENGINE_SHA, readme)
         self.assertNotIn("--branch dev", readme)
         self.assertNotIn("/tree/dev", readme)
