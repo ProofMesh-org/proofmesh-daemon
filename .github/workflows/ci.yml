@@ -222,6 +222,8 @@ jobs:
           ref: ${{ steps.pins.outputs.old_web }}
           path: web-old
           persist-credentials: false
+      - name: 检查两版 Engine 的 Rust 编译输入是否包含在 Host 构建上下文
+        run: python3 daemon/tests/check_host_build_context.py engine-src engine-old
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: 构建控制台镜像
         run: |

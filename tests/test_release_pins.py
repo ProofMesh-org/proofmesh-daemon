@@ -131,6 +131,7 @@ class ReleasePinsAndWorkflowHardeningTests(unittest.TestCase):
             self.assertRegex(baseline[key], SHA40_RE)
         ci = (WORKFLOWS_DIR / "ci.yml").read_text(encoding="utf-8")
         self.assertIn("tests/fixtures/upgrade-v4.2.1.json", ci)
+        self.assertIn("check_host_build_context.py engine-src engine-old", ci)
         self.assertIn("ref: ${{ steps.pins.outputs.old_engine }}", ci)
         self.assertIn("ref: ${{ steps.pins.outputs.old_web }}", ci)
         self.assertIn("PROOFMESH_UPGRADE_FROM_HOST_IMAGE: proofmesh-daemon:host-upgrade-from", ci)
@@ -177,6 +178,7 @@ class ReleasePinsAndWorkflowHardeningTests(unittest.TestCase):
         self.assertNotIn("/artifacts", host_dockerfile)
         self.assertIn("cargo build --locked --release -p pm-host", host_dockerfile)
         self.assertIn("COPY proofmesh/schema/sql /src/proofmesh/schema/sql", host_dockerfile)
+        self.assertIn("COPY contracts /src/contracts", host_dockerfile)
 
     def test_readme_aligned_with_release_pins_and_capabilities(self):
         readme = README_FILE.read_text(encoding="utf-8")
