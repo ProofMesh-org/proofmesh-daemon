@@ -176,6 +176,7 @@ class ReleasePinsAndWorkflowHardeningTests(unittest.TestCase):
 
         self.assertNotIn("/artifacts", host_dockerfile)
         self.assertIn("cargo build --locked --release -p pm-host", host_dockerfile)
+        self.assertIn("COPY proofmesh/schema/sql /src/proofmesh/schema/sql", host_dockerfile)
 
     def test_readme_aligned_with_release_pins_and_capabilities(self):
         readme = README_FILE.read_text(encoding="utf-8")
