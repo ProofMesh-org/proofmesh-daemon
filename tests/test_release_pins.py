@@ -72,6 +72,47 @@ class ReleasePinsAndWorkflowHardeningTests(unittest.TestCase):
         self.assertIn("ubuntu-24.04-arm", images_text)
         self.assertIn("docker buildx imagetools create", images_text)
 
+    def test_web_image_tag_distinguishes_sources_and_publish_attempts(self):
+        workflow = (WORKFLOWS_DIR / "images.yml").read_text(encoding="utf-8")
+        prefix = re.search(r"(?m)^ +tag_prefix: (.+)$", workflow).group(1)
+        template = re.search(r"(?m)^ +TAG: (.+)$", workflow).group(1)
+        template = template.replace("${{ needs.plan.outputs.tag_prefix }}", prefix)
+
+        def render(web, daemon, run="12345678901234567890", attempt="1"):
+            tag = (
+                template.replace("${{ steps.ref.outputs.full_commit }}", web)
+                .replace("${{ github.sha }}", daemon)
+                .replace("${{ github.run_id }}", run)
+                .replace("${{ github.run_attempt }}", attempt)
+            )
+            self.assertLessEqual(len(tag), 128)
+            self.assertRegex(tag, r"^web-[a-z0-9-]+$")
+            self.assertIn(web, tag)
+            self.assertIn(daemon, tag)
+            return tag
+
+        web, daemon = "a" * 40, "b" * 40
+        first = render(web, daemon)
+        self.assertNotEqual(first, render(web, daemon[:-1] + "c"))
+        self.assertNotEqual(first, render(web[:-1] + "c", daemon))
+        self.assertNotEqual(first, render(web, daemon, run="2"))
+        self.assertNotEqual(first, render(web, daemon, attempt="2"))
+        self.assertIn("WEB_ALIAS: web-${{ needs.plan.outputs.commit }}", workflow)
+        for tag in ("${TAG}", "${WEB_ALIAS}", "web-latest"):
+            self.assertIn('-t "${IMAGE}:' + tag + '"', workflow)
+
+    def test_web_image_release_record_uses_the_published_index(self):
+        workflow = (WORKFLOWS_DIR / "images.yml").read_text(encoding="utf-8")
+        self.assertIn('imagetools inspect "${IMAGE}:${TAG}"', workflow)
+        self.assertIn('[[ "$index_digest" =~ ^sha256:[a-f0-9]{64}$ ]]', workflow)
+        self.assertIn("WEB_COMMIT: ${{ needs.plan.outputs.full_commit }}", workflow)
+        self.assertIn("web_commit: env.WEB_COMMIT", workflow)
+        self.assertIn("daemon_commit: env.GITHUB_SHA", workflow)
+        self.assertIn('--arg index "$index_digest"', workflow)
+        self.assertIn('image: (env.IMAGE + "@" + $index)', workflow)
+        self.assertIn('native_digests: {"linux/amd64": $amd64, "linux/arm64": $arm64}', workflow)
+        self.assertIn("path: ${{ runner.temp }}/web-image.json", workflow)
+
     def test_cargo_invocations_enforce_locked_everywhere(self):
         targets = [HOST_DOCKERFILE, *sorted(WORKFLOWS_DIR.glob("*.yml"))]
         cargo_cmd_re = re.compile(

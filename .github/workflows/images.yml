@@ -5,11 +5,8 @@ name: Console image
 # (plan S8 / DAEMON-9). The recipe lives here; the source lives in proofmesh-web,
 # so the workflow checks both out.
 #
-# Image: ghcr.io/<owner>/proofmesh-daemon:web-<web-commit>
-#        ghcr.io/<owner>/proofmesh-daemon:web-latest
-#
-# Tags carry the web commit because the image *is* the web build; the daemon
-# version is recorded as an OCI label instead of a second mutable tag.
+# Each publication identifies the Web sources, Daemon recipe and run attempt.
+# web-<short-web-commit> and web-latest remain moving aliases for existing users.
 
 on:
   workflow_dispatch:
@@ -38,7 +35,7 @@ jobs:
       version: ${{ steps.ref.outputs.version }}
       owner: ${{ steps.ref.outputs.owner }}
       image: ${{ steps.ref.outputs.image }}
-      tag: ${{ steps.ref.outputs.tag }}
+      tag_prefix: web-${{ steps.ref.outputs.full_commit }}-daemon-${{ github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -69,7 +66,6 @@ jobs:
           # GHCR requires a lowercase repository name; the org name is not.
           owner="$(printf '%s' '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
           echo "full_commit=${full_commit}" >> "$GITHUB_OUTPUT"
-          echo "tag=web-${commit}" >> "$GITHUB_OUTPUT"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "commit=${commit}" >> "$GITHUB_OUTPUT"
           echo "owner=${owner}" >> "$GITHUB_OUTPUT"
@@ -158,10 +154,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Publish multi-arch console image tags
+      - name: Publish and record the multi-arch console image
         env:
           IMAGE: ${{ needs.plan.outputs.image }}
-          TAG: ${{ needs.plan.outputs.tag }}
+          # A publish-only retry may reuse the original plan.
+          TAG: ${{ needs.plan.outputs.tag_prefix }}-r${{ github.run_id }}-${{ github.run_attempt }}
+          WEB_ALIAS: web-${{ needs.plan.outputs.commit }}
+          WEB_VERSION: ${{ needs.plan.outputs.version }}
+          WEB_COMMIT: ${{ needs.plan.outputs.full_commit }}
         run: |
           set -euo pipefail
           amd64_digest="$(tr -d '\r\n' < digest-amd64/digest)"
@@ -170,21 +170,32 @@ jobs:
           [[ "$arm64_digest" =~ ^sha256:[a-f0-9]{64}$ ]]
           docker buildx imagetools create \
             -t "${IMAGE}:${TAG}" \
+            -t "${IMAGE}:${WEB_ALIAS}" \
             -t "${IMAGE}:web-latest" \
             "${IMAGE}@${amd64_digest}" \
             "${IMAGE}@${arm64_digest}"
 
-      - name: Record the published digest
-        env:
-          IMAGE: ${{ needs.plan.outputs.image }}
-          TAG: ${{ needs.plan.outputs.tag }}
-          WEB_VERSION: ${{ needs.plan.outputs.version }}
-          WEB_COMMIT: ${{ needs.plan.outputs.commit }}
-        run: |
-          set -euo pipefail
           index_digest="$(docker buildx imagetools inspect "${IMAGE}:${TAG}" --format '{{json .Manifest}}' | jq -r .digest)"
           [[ "$index_digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          jq -n --arg index "$index_digest" --arg amd64 "$amd64_digest" --arg arm64 "$arm64_digest" '{
+            image: (env.IMAGE + "@" + $index),
+            tag: env.TAG,
+            web_version: env.WEB_VERSION,
+            web_commit: env.WEB_COMMIT,
+            daemon_commit: env.GITHUB_SHA,
+            index_digest: $index,
+            native_digests: {"linux/amd64": $amd64, "linux/arm64": $arm64}
+          }' > "$RUNNER_TEMP/web-image.json"
           {
-            echo "published ${TAG} (web ${WEB_VERSION}, commit ${WEB_COMMIT}, index ${index_digest})"
-            echo "architectures: linux/amd64, linux/arm64"
+            echo "Published ${IMAGE}:${TAG}"
+            echo "- Web ${WEB_VERSION} (${WEB_COMMIT})"
+            echo "- Daemon ${GITHUB_SHA}"
+            echo "- linux/amd64, linux/arm64"
+            printf '\n`PROOFMESH_WEB_IMAGE=%s@%s`\n' "$IMAGE" "$index_digest"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-image-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/web-image.json
+          if-no-files-found: error
