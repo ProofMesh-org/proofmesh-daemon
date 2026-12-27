@@ -4,7 +4,7 @@ Two layers are exercised:
 
 * static text checks on ``compose.yml`` and both Dockerfiles: the stack is
   exactly db/host/web, the state volume is mounted only by host at /state,
-  artifacts are mounted read-only on host only, no verifier/Host token
+  legacy artifacts mounts are absent, no verifier/Host token
   environment variables or credential file names appear, and each Dockerfile
   defines a HEALTHCHECK whose probe and timing match the Compose healthcheck
   (so a bare ``docker run`` is not left unprotected);
@@ -220,7 +220,7 @@ class StaticComposeContractTests(unittest.TestCase):
     def test_state_and_artifacts_mounts_static(self):
         host = self.blocks["host"]
         self.assertRegex(host, r"(?m)^\s*-\s*state:/state\s*$")
-        self.assertRegex(host, r"(?m)^\s*-\s*artifacts:/artifacts:ro\s*$")
+        self.assertNotRegex(host, r"(?m)^\s*-\s*artifacts:")
         for name in ("db", "web"):
             block = strip_comment_lines(self.blocks[name])
             self.assertNotRegex(block, r"(?m)^\s*-\s*state:")
@@ -293,7 +293,8 @@ class RenderedComposeContractTests(unittest.TestCase):
         cls.env_file = cls.tempdir / "valid.env"
         cls.env_file.write_text(
             "POSTGRES_PASSWORD=ci-only\n"
-            "PROOFMESH_HOST_IMAGE=example.invalid/host:ci\n",
+            "PROOFMESH_HOST_IMAGE=example.invalid/host:ci\n"
+            "PROOFMESH_WEB_IMAGE=example.invalid/web:ci\n",
             encoding="utf-8",
         )
 
@@ -328,7 +329,7 @@ class RenderedComposeContractTests(unittest.TestCase):
     def test_rendered_services_and_volumes_are_exact(self):
         doc = self.render_json()
         self.assertEqual(set(doc["services"]), {"db", "host", "web"})
-        self.assertEqual(set(doc["volumes"]), {"db", "state", "artifacts"})
+        self.assertEqual(set(doc["volumes"]), {"db", "state"})
         self.assertEqual(doc["volumes"]["state"]["name"], "proofmesh_state")
 
     def test_rendered_state_volume_is_host_private_at_state(self):
@@ -348,7 +349,7 @@ class RenderedComposeContractTests(unittest.TestCase):
                          "state volume must not be read-only for the Host")
         self.assertEqual(
             {volume.get("target") for volume in services["host"].get("volumes") or []},
-            {"/state", "/artifacts"},
+            {"/state"},
         )
         for name in ("db", "web"):
             with self.subTest(service=name):
@@ -359,18 +360,9 @@ class RenderedComposeContractTests(unittest.TestCase):
                     f"{name} must not mount anything at /state",
                 )
 
-    def test_rendered_artifacts_volume_is_read_only_on_host_only(self):
+    def test_no_legacy_artifacts_mounts(self):
         services = self.render_json()["services"]
-        host_artifacts = [
-            volume for volume in services["host"].get("volumes") or []
-            if volume.get("source") == "artifacts"
-        ]
-        self.assertEqual(len(host_artifacts), 1)
-        self.assertEqual(host_artifacts[0].get("type"), "volume")
-        self.assertEqual(host_artifacts[0].get("target"), "/artifacts")
-        self.assertIs(host_artifacts[0].get("read_only"), True,
-                      "artifacts must be mounted read-only")
-        for name in ("db", "web"):
+        for name in services:
             with self.subTest(service=name):
                 volumes = services[name].get("volumes") or []
                 self.assertFalse(
@@ -413,6 +405,9 @@ class RenderedComposeContractTests(unittest.TestCase):
     def test_rendered_defaults_are_loopback_and_expected_ports(self):
         services = self.render_json()["services"]
         environment = services["host"]["environment"]
+        self.assertEqual(environment["PROOFMESH_CAPABILITIES"], "core")
+        self.assertNotIn("PROOFMESH_RUST_ROUTES", environment)
+        self.assertNotIn("PROOFMESH_CLIENT_ARTIFACTS_DIR", environment)
         self.assertEqual(environment["PROOFMESH_PUBLIC_URL"], "")
         self.assertEqual(environment["PROOFMESH_BIND"], "127.0.0.1")
         self.assertEqual(environment["PROOFMESH_PORT"], "8080")
@@ -445,16 +440,16 @@ class RenderedComposeContractTests(unittest.TestCase):
             positive.returncode, 0,
             f"compose must render with valid env first (exit {positive.returncode})",
         )
-        missing_password = self.tempdir / "no-password.env"
-        missing_password.write_text(
-            "PROOFMESH_HOST_IMAGE=example.invalid/host:ci\n", encoding="utf-8"
-        )
-        missing_image = self.tempdir / "no-image.env"
-        missing_image.write_text("POSTGRES_PASSWORD=ci-only\n", encoding="utf-8")
-        for env_file, missing in (
-            (missing_password, "POSTGRES_PASSWORD"),
-            (missing_image, "PROOFMESH_HOST_IMAGE"),
-        ):
+        required = ["POSTGRES_PASSWORD", "PROOFMESH_HOST_IMAGE"]
+        # The paired-image release leaves WEB_IMAGE blank in the example.
+        if "PROOFMESH_WEB_IMAGE=" in (ROOT / ".env.example").read_text().splitlines():
+            required.append("PROOFMESH_WEB_IMAGE")
+        for missing in required:
+            env_file = self.tempdir / f"no-{missing}.env"
+            env_file.write_text("".join(
+                line for line in self.env_file.read_text().splitlines(keepends=True)
+                if not line.startswith(f"{missing}=")
+            ), encoding="utf-8")
             with self.subTest(missing=missing):
                 result = self.render(env_file=env_file)
                 self.assertNotEqual(
