@@ -350,6 +350,20 @@ class ComposeRenderedNoticeTests(EntrypointFixture):
         capabilities = ",".join([*defaults, "admin-control"])
         self.assertEqual(self.host_environment({key: capabilities})[key], capabilities)
 
+    def test_capability_allowlist_upgrade(self):
+        legacy = "PROOFMESH_RUST_ROUTES"
+        key = "PROOFMESH_CAPABILITIES"
+        for overrides, expected in (
+            ({legacy: "health"}, "core"),
+            ({legacy: "health", key: ""}, "core"),
+            ({legacy: "health,admin-control"}, "core"),
+            ({legacy: "health,admin-control", key: "health"}, "health"),
+        ):
+            with self.subTest(overrides=overrides):
+                host = self.host_environment(overrides)
+                self.assertNotIn(legacy, host)
+                self.assertEqual(host[key], expected)
+
     def test_external_database_url_reaches_host_only(self):
         url = "postgresql://example.invalid/proofmesh"
         services = self.render({"PROOFMESH_DATABASE_URL": url})["services"]
