@@ -9,10 +9,13 @@ ARG PYTHON_VERSION=3.12
 
 FROM rust:${RUST_VERSION}-slim-bookworm AS control-plane
 WORKDIR /src/rust
-# Cargo 需要完整的工作区成员。pm-data 编译时嵌入 schema_bundle.json。
+# Cargo 需要完整的工作区成员。pm-data 编译时嵌入 schema_bundle.json
+# 以及 Engine 根目录下的迁移 SQL 与 verifier 契约，保留 include_str! 的相对路径。
 COPY rust/Cargo.toml rust/Cargo.lock ./
 COPY rust/crates ./crates
 COPY rust/tools ./tools
+COPY proofmesh/schema/sql /src/proofmesh/schema/sql
+COPY contracts /src/contracts
 ARG ENGINE_COMMIT=unknown
 ARG CARGO_BUILD_JOBS=4
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \

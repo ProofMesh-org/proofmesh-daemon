@@ -167,6 +167,7 @@ def check_web(port, token):
     runtime = get_json("/api/runtime", bearer=token)
     require(runtime.get("client_artifacts_hosted") is False,
             "default stack must not advertise unserved client artifacts")
+    return runtime
 
 
 def main():
@@ -179,6 +180,19 @@ def main():
     ) if key in os.environ}
     for key in ("PROOFMESH_HOST_IMAGE", "PROOFMESH_WEB_IMAGE"):
         require(env.get(key), f"set {key} to a local image tag")
+    target_pins = json.loads((ROOT / "release-pins.json").read_text(encoding="utf-8"))
+    old_pins = json.loads((ROOT / "tests/fixtures/upgrade-v4.2.1.json").read_text(encoding="utf-8"))
+    target_images = {key: env[key] for key in ("PROOFMESH_HOST_IMAGE", "PROOFMESH_WEB_IMAGE")}
+    old_images = {
+        key: os.environ.get(key.replace("PROOFMESH_", "PROOFMESH_UPGRADE_FROM_"))
+        for key in target_images
+    }
+    upgrade = any(old_images.values())
+    require(not upgrade or all(old_images.values()), "set both upgrade baseline images")
+    expected_schema = os.environ.get("PROOFMESH_EXPECTED_SCHEMA")
+    require(not upgrade or (expected_schema and expected_schema.isdigit()
+                            and int(expected_schema) > old_pins["schema_version"]),
+            "set PROOFMESH_EXPECTED_SCHEMA to the target manifest's highest migration")
     # The HTTP checks target this machine. Never send a test credential to a
     # local port when the published service actually lives on a remote engine.
     try:
@@ -216,9 +230,25 @@ def main():
         return compose("psql", "exec", "-T", "db", "psql", "-XAtq", "-U", "proofmesh",
                        "-d", "proofmesh", "-v", "ON_ERROR_STOP=1", stdin=statement.encode()).stdout
 
-    def start(previous=None):
-        phase = "cold start" if previous is None else "recreation"
+    def assert_image_revisions(pins):
+        # Verify both actual selected images before running them; CI supplies
+        # full source SHA labels for both images, including the baseline pair.
+        for image_key, pin_key in (("PROOFMESH_HOST_IMAGE", "engine_commit"),
+                                   ("PROOFMESH_WEB_IMAGE", "web_commit")):
+            try:
+                revision = subprocess.check_output(
+                    ["docker", "image", "inspect", "--format",
+                     '{{index .Config.Labels "org.opencontainers.image.revision"}}',
+                     env[image_key]],
+                    env=env, stderr=subprocess.PIPE, timeout=15,
+                ).decode().strip()
+            except (OSError, subprocess.SubprocessError):
+                raise SmokeError(f"could not inspect {image_key}") from None
+            require(revision == pins[pin_key], f"{image_key} source revision does not match pins")
+
+    def start(phase, pins, previous=None):
         print(f"{project} {phase}", flush=True)
+        assert_image_revisions(pins)
         compose("stack startup", "up", "-d", "--pull", "never", "--force-recreate",
                 "--wait", "--wait-timeout", "120", timeout=150)
         address, _, port = compose("web port", "port", "web", "8080").stdout.strip().partition(b":")
@@ -239,18 +269,65 @@ def main():
         require(output.count("已生成 Host 管理令牌".encode()) == expected,
                 f"expected {expected} first-run notices")
         host("pm-host", "--check-migrations", timeout=30)
-        check_web(int(port), token.decode("ascii"))
+        runtime = check_web(int(port), token.decode("ascii"))
+        require(runtime.get("commit") == pins["engine_commit"], "running Host commit does not match pins")
+        if "version" in pins:
+            require(runtime.get("version") == pins["version"], "unexpected baseline Host version")
         return token
 
     marker = secrets.token_hex(16)
     compose("PostgreSQL image", "pull", "--policy", "missing", "db", timeout=600)
     try:
-        token = start()
+        if upgrade:
+            # Start the original Host/console pair, not the new binary pointed
+            # at an empty database. Stop Host/Web before inserting the fixture
+            # so the old background workers cannot mutate it during the test.
+            env.update(old_images)
+            token = start("v4.2.1 baseline", old_pins)
+            require(sql("SELECT max(version) FROM schema_migrations;").strip()
+                    == str(old_pins["schema_version"]).encode(),
+                    "baseline database did not have the expected old migrations")
+            require(sql("SELECT EXISTS (SELECT 1 FROM information_schema.columns "
+                        "WHERE table_schema='public' AND table_name='tasks' AND column_name='merge_mode');")
+                    .strip() == b"f", "baseline unexpectedly has the new schema")
+            old_ledger = sql("SELECT version, name, checksum FROM schema_migrations ORDER BY version;")
+            compose("stop old Host and Web", "stop", "host", "web", timeout=60)
+            sql("INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,tags,dispatch_enabled) "
+                "VALUES ('pm-upgrade-smoke','UpgradeSmoke','True','[]','lean',"
+                "'[\"goldbach:catalogue-paused\"]',1);")
+        else:
+            token = start("cold start", target_pins)
+
         sql("CREATE TABLE public._pm_stack_smoke (marker text);"
             f"INSERT INTO public._pm_stack_smoke VALUES ('{marker}');")
-        start(token)
+
+        if upgrade:
+            # Keep the same PostgreSQL and state volumes; only switch the
+            # two application images. Entrypoint must perform real migration.
+            env.update(target_images)
+            start("upgrade to pinned release", target_pins, token)
+            require(sql("SELECT max(version) FROM schema_migrations;").strip()
+                    == expected_schema.encode(), "target migration ledger is incomplete")
+            require(sql(f"SELECT version, name, checksum FROM schema_migrations WHERE version <= "
+                        f"{old_pins['schema_version']} ORDER BY version;") == old_ledger,
+                    "existing migration ledger changed")
+            # Migration 0039 removes the legacy tag; 0045 introduces merge_mode.
+            # Verify old business data, not just an unrelated marker table.
+            preserved = sql("SELECT module_name, frozen_statement, dispatch_enabled, pause_reason, "
+                            "tags::jsonb, merge_mode, merged_manifest_json IS NULL FROM tasks "
+                            "WHERE task_id='pm-upgrade-smoke';").strip()
+            require(preserved == b"UpgradeSmoke|True|0|catalogue_paused|[]|single_file|t",
+                    "existing task data was lost or migration transforms did not apply")
+
+        start("recreation", target_pins, token)
         require(sql("SELECT marker FROM public._pm_stack_smoke;").strip() == marker.encode(),
                 "database marker did not persist")
+        if upgrade:
+            require(sql("SELECT max(version) FROM schema_migrations;").strip()
+                    == expected_schema.encode(), "migration ledger changed after restart")
+            require(sql("SELECT count(*) FROM tasks WHERE task_id='pm-upgrade-smoke' "
+                        "AND pause_reason='catalogue_paused' AND merge_mode='single_file';")
+                    .strip() == b"1", "migrated task did not persist")
     finally:
         failed = sys.exc_info()[0] is not None
         try:

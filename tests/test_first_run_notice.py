@@ -184,7 +184,8 @@ class EntrypointFixture(unittest.TestCase):
         self.env_file = self.root / "compose.env"
         self.env_file.write_text(
             "POSTGRES_PASSWORD=fixture\n"
-            "PROOFMESH_HOST_IMAGE=example.invalid/daemon-host:ci\n",
+            "PROOFMESH_HOST_IMAGE=example.invalid/daemon-host:ci\n"
+            "PROOFMESH_WEB_IMAGE=example.invalid/daemon-web:ci\n",
             encoding="utf-8",
         )
         self.env = {
