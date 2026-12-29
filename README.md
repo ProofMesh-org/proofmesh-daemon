@@ -110,6 +110,8 @@ test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainer
 
 管理页面默认位于 `http://127.0.0.1:8080/admin`。通过 HTTPS 反代访问时使用公开站点的 `/admin`。
 
+升级已有站点时，请先[迁移 Host 路由白名单](docs/compose-capabilities.md)。新键缺失或留空时，Compose 会使用 `core`，可能扩大原有访问范围。
+
 **管理已有成员令牌**需要显式启用 `admin-control`，默认关闭。Engine 4 的 `/api/admin/tokens` 支持查询，相关子路由可撤销令牌或调整信任状态。启用该路由组不会提供成员令牌签发功能。请先限制管理接口的访问范围，再按以下步骤启用。
 
 1. 在 `.env` 中设置 `PROOFMESH_CAPABILITIES=core,admin-control`（默认值为 `core`）。首次设置可参考 `.env.example`。
