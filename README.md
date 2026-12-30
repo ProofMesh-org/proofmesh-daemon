@@ -147,7 +147,7 @@ docker compose config -q && docker compose up -d --wait --no-deps host web
 
 - **站点维护者**按 [ProofMesh-Verifier 部署说明](https://github.com/ProofMesh-org/ProofMesh-Verifier/blob/main/deploy/README.md)单独部署 `pm-verifier-server`。三服务栈不提供队列或 Worker。Web 默认对 `/v1/*` 返回 JSON 404。启用时，先配置 HTTPS 边缘代理，再把 `PROOFMESH_VERIFIER_UPSTREAM` 指向 Web 可达的 Worker 监听地址（例如私有网络中的 `verifier:8792`）。禁止代理内部监听端口 `8791` 或 `/internal/*`。
 - **版本匹配**以 [release-pins.json](release-pins.json) 的 `verifier_commit` 为准。当前 Web 仅代理 12 条 Worker POST 路由（包括 `/v1/enroll` 和兼容的 `/v1/draft/enroll`），请求体上限 64 KiB。上游较新版本增加的 `/v1/dispatch-ack` 不在本版白名单内。升级独立服务或参与端前先核对所需路由。
-- **参与者**在自己的设备上按 [Client 的独立验证节点指南](https://github.com/ProofMesh-org/proofmesh-client#独立验证节点)安装、授权并自检（已安装 `proofmesh-client` 时也可运行 `python -m proofmesh_client login --url "$PROOFMESH_URL" --install verifier`）。默认只接草稿，正式 L1 还需要站点授权。Client 安装器维护本机 Compose 和个人凭据，不通过明文环境变量传凭据，而是通过文件挂载传递令牌（`PM_VERIFY_WORKER_TOKEN_FILE=/run/secrets/draft_pat`：优先以只读文件 secret 直接绑定 Mode A，不可读时改用外部命名卷 `<project>_pm_draft_pat` Mode B，卷内权限 `0400`）。Docker 管理员仍可访问该文件。自动更新、固定版本和[参与端回滚](https://github.com/ProofMesh-org/proofmesh-client/blob/main/docs/COMPATIBILITY.md#成员侧与-verifier-回滚)由 Client 管理，与服务端升级分开。
+- **参与者**在自己的设备上按 [Client 的独立验证节点指南](https://github.com/ProofMesh-org/proofmesh-client#独立验证节点)安装、授权并自检。默认只接草稿，正式 L1 还需要站点授权。Client 安装器维护本机 Compose 和个人凭据，不通过明文环境变量传凭据，而是通过文件挂载传递令牌（`PM_VERIFY_WORKER_TOKEN_FILE=/run/secrets/draft_pat`：优先以只读文件 secret 直接绑定 Mode A，不可读时改用外部命名卷 `<project>_pm_draft_pat` Mode B，卷内权限 `0400`）。Docker 管理员仍可访问该文件。自动更新、固定版本和[参与端回滚](https://github.com/ProofMesh-org/proofmesh-client/blob/main/docs/COMPATIBILITY.md#成员侧与-verifier-回滚)由 Client 管理，与服务端升级分开。
 
 ### 从旧版独立 verifier 升级
 
