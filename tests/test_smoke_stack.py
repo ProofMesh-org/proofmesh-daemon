@@ -29,6 +29,7 @@ class SmokeGuardTests(unittest.TestCase):
         return json.dumps([{
             "Config": {"Env": self.environment[self.service]},
             "Mounts": self.mounts[self.service],
+            "HostConfig": {"CapAdd": ["NET_BIND_SERVICE"] if self.service == "web" else []},
             "State": {"Health": {"Status": "healthy"}},
         }]).encode()
 

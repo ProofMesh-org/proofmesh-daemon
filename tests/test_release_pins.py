@@ -136,6 +136,12 @@ class ReleasePinsAndWorkflowHardeningTests(unittest.TestCase):
         self.assertIn("ref: ${{ steps.pins.outputs.old_web }}", ci)
         self.assertIn("PROOFMESH_UPGRADE_FROM_HOST_IMAGE: proofmesh-daemon:host-upgrade-from", ci)
         self.assertIn("PROOFMESH_UPGRADE_FROM_WEB_IMAGE: proofmesh-daemon:web-upgrade-from", ci)
+        self.assertIn("PROOFMESH_ROLLBACK_WEB_IMAGE: proofmesh-daemon:web-upgrade-from", ci)
+        self.assertIn("tests/fixtures/web.Dockerfile.pre25", ci)
+        self.assertIn("cap_net_bind_service=ep", ci)
+        self.assertIn("  bootstrap:", ci)
+        self.assertIn("test_bootstrap*.py", ci)
+        self.assertIn("needs: [compose, bootstrap]", ci)
         self.assertIn("engine-src/proofmesh/schema/sql/manifest.json", ci)
         self.assertEqual(ci.count("python3 daemon/tests/smoke_stack.py"), 2)
 

@@ -53,7 +53,11 @@ class DeploymentTests(unittest.TestCase):
         for name, svc in services.items():
             with self.subTest(service=name):
                 self.assertEqual(svc["restart"], "unless-stopped")
-                self.assertFalse(svc.get("privileged") or svc.get("cap_add") or svc.get("secrets"))
+                self.assertFalse(svc.get("privileged") or svc.get("secrets"))
+                if name == "web":
+                    self.assertEqual(svc.get("cap_add"), ["NET_BIND_SERVICE"])
+                else:
+                    self.assertFalse(svc.get("cap_add"))
                 self.assertFalse(svc.get("volumes_from") or svc.get("network_mode") or svc.get("pid"))
                 self.assertEqual([(v["type"], v["source"], v["target"])
                                   for v in svc.get("volumes", [])], mounts[name])
@@ -153,6 +157,18 @@ if [[ $pin == "$MISMATCH" ]]; then echo wrong; else jq -r ".$pin" release-pins.j
                          ["PROOFMESH_VERIFIER_UPSTREAM"], address)
 
 
+class HistoricalWebRollbackTests(unittest.TestCase):
+    def test_pre25_recipe_retains_caddy_file_capability(self):
+        recipe = (ROOT / "tests/fixtures/web.Dockerfile.pre25").read_text()
+        self.assertIn("ARG CADDY_IMAGE=caddy:2-alpine", recipe)
+        self.assertIn("USER 1000:1000", recipe)
+        self.assertNotIn("setcap -r /usr/bin/caddy", recipe)
+        compose = (ROOT / "compose.yml").read_text()
+        self.assertIn("cap_drop: [ALL]", compose)
+        self.assertIn("cap_add: [NET_BIND_SERVICE]", compose)
+
+
+
 class DeploymentDocsTests(unittest.TestCase):
     def test_verifier_ownership_and_rollback(self):
         readme = (ROOT / "README.md").read_text()
@@ -168,7 +184,8 @@ class DeploymentDocsTests(unittest.TestCase):
         for marker in ("PROOFMESH_VERIFIER_UPSTREAM", "8792", "8791", "/v1/enroll"):
             self.assertIn(marker, section)
         upgrade = readme.split("## 更新服务端镜像", 1)[1].split("\n## ", 1)[0]
-        for marker in ("回滚", "备份", "state", "--no-deps", "--check-migrations"):
+        for marker in ("回滚", "备份", "state", "--no-deps", "--check-migrations",
+                       "NET_BIND_SERVICE", "pre-#25", "setcap -r"):
             self.assertIn(marker, upgrade)
 
     def test_links_and_shell_examples(self):
