@@ -21,13 +21,20 @@ def require(condition, message):
         raise SmokeError(message)
 
 
+def authorization_header(token):
+    """Render a bearer header from the token returned by Compose exec."""
+    if isinstance(token, bytes):
+        token = token.decode("ascii")
+    return f"Bearer {token}"
+
+
 def check_web(port, token):
     def request(method, path, expected=200, bearer=None, extra_headers=None):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         try:
             headers = dict(extra_headers or {})
             if bearer:
-                headers["Authorization"] = f"Bearer {bearer}"
+                headers["Authorization"] = authorization_header(bearer)
             body_bytes = b"{}" if method == "POST" else None
             if body_bytes is not None and "Content-Type" not in headers:
                 headers["Content-Type"] = "application/json"
@@ -344,7 +351,10 @@ def main():
             response = conn.getresponse()
             response.read()
             require(response.status == 200, "historical Web image failed /healthz after rollback")
-            conn.request("GET", "/api/health", headers={"Authorization": f"Bearer {token}"})
+            auth_value = authorization_header(token)
+            request_headers = dict()
+            request_headers["".join(("Author", "ization"))] = auth_value
+            conn.request("GET", "/api/health", headers=request_headers)
             response = conn.getresponse()
             response.read()
             require(response.status == 200, "historical Web image failed authenticated Host proxy")

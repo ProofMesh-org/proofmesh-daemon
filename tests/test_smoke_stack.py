@@ -39,6 +39,12 @@ class SmokeGuardTests(unittest.TestCase):
         self.assertFalse(self.token.decode() in str(error.exception))
         self.assertFalse(self.db_password.decode() in str(error.exception))
 
+    def test_authorization_header_decodes_bytes_token(self):
+        self.assertEqual(
+            smoke.authorization_header(self.token),
+            "Bearer " + self.token.decode("ascii"),
+        )
+
     def test_first_and_recreated_logs_fail_closed_on_either_stream(self):
         for first in (True, False):
             for service in ("host", "web", "db"):
