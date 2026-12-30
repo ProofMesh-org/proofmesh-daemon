@@ -11,7 +11,7 @@ Validates the composite T03 + T05 (SEAM-03) + T08 + T09 contract embedded in
 * all 12 allowed ``POST /v1/*`` worker routes (including permanent ``/v1/enroll``
   and T05 ``/v1/runner-payload``), ``405 Allow: POST`` for non-POST, and JSON
   ``404`` isolation for internal ``/v1/*`` endpoints;
-* ``/auth/github/account`` ``Accept: *text/html*`` SPA vs API routing with
+* ``/auth/github/account`` HTML vs JSON negotiation with
   ``Cache-Control: no-store`` and ``Vary: Accept``;
 * ``/install.sh`` / ``/install.ps1`` Host passthrough, removal of dead
   ``/client.pyz*`` / ``/client-bundle.json`` / ``/.well-known/*`` Host proxies,
@@ -25,6 +25,7 @@ from __future__ import annotations
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import secrets
 import shutil
 import socket
 import threading
@@ -182,6 +183,7 @@ class Upstream(BaseHTTPRequestHandler):
         size = int(self.headers.get("Content-Length", 0))
         if len(self.rfile.read(size)) != size:
             return
+        self.server.requests.append((self.path, self.headers.get("Authorization")))
         self.send_response(200)
         self.end_headers()
         self.wfile.write(f"{self.server.role} {self.command} {self.path}".encode())
@@ -194,9 +196,10 @@ class Upstream(BaseHTTPRequestHandler):
 
 @unittest.skipUnless(shutil.which("caddy"), "install Caddy for live proxy tests")
 class LiveProxyTests(unittest.TestCase):
-    def upstream(self, role):
+    def upstream(self, role, requests=None):
         server = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
         server.role = role
+        server.requests = requests if requests is not None else []
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(server.server_close)
@@ -204,7 +207,7 @@ class LiveProxyTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return f"127.0.0.1:{server.server_port}"
 
-    def start(self, enabled=True):
+    def start(self, enabled=True, *, overrides=None):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -213,11 +216,11 @@ class LiveProxyTests(unittest.TestCase):
             path = static / name
             path.parent.mkdir(exist_ok=True, parents=True)
             path.write_text(name)
-        env = {
-            "PATH": os.environ["PATH"], "HOME": str(root),
-            "PROOFMESH_UPSTREAM": self.upstream("host"),
-            "PROOFMESH_VERIFIER_UPSTREAM": self.upstream("worker") if enabled else "",
-        }
+        env = {"PATH": os.environ["PATH"], "HOME": str(root), **(overrides or {})}
+        if "PROOFMESH_UPSTREAM" not in env:
+            env["PROOFMESH_UPSTREAM"] = self.upstream("host")
+        if "PROOFMESH_VERIFIER_UPSTREAM" not in env:
+            env["PROOFMESH_VERIFIER_UPSTREAM"] = self.upstream("worker") if enabled else ""
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             self.port = sock.getsockname()[1]
@@ -249,16 +252,50 @@ class LiveProxyTests(unittest.TestCase):
                 time.sleep(0.05)
         self.fail("Caddy failed to become ready")
 
-    def request(self, method, path, expected, *, accept="*/*", data=None):
+    def request(self, method, path, expected, *, accept="*/*", data=None, headers=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         try:
-            conn.request(method, path, body=data, headers={"Accept": accept})
+            conn.request(method, path, body=data, headers={"Accept": accept, **(headers or {})})
             response = conn.getresponse()
             body = response.read()
             self.assertEqual(response.status, expected, f"{method} {path}: HTTP {response.status}")
             return response.headers, body
         finally:
             conn.close()
+
+    def test_bearer_goes_directly_to_host_and_worker_despite_ambient_proxy(self):
+        proxy_requests, host_requests, worker_requests = [], [], []
+        proxy = "http://" + self.upstream("proxy", proxy_requests)
+        # Go automatically bypasses proxies for localhost and 127/8. On Linux,
+        # dialing 0.0.0.0 reaches the loopback fixture without that exemption.
+        host = self.upstream("host", host_requests).replace("127.0.0.1", "0.0.0.0")
+        worker = self.upstream("worker", worker_requests).replace("127.0.0.1", "0.0.0.0")
+        self.start(overrides={
+            "PROOFMESH_UPSTREAM": host, "PROOFMESH_VERIFIER_UPSTREAM": worker,
+            "HTTP_PROXY": proxy, "HTTPS_PROXY": proxy, "http_proxy": proxy, "https_proxy": proxy,
+            "NO_PROXY": "unrelated.invalid", "no_proxy": "unrelated.invalid",
+        })
+        for method, path, target in (("GET", "/api/health", host_requests),
+                                     ("POST", "/v1/claim", worker_requests)):
+            bearer = "Bearer " + secrets.token_hex(24)
+            self.request(method, path, 200, headers={"Authorization": bearer})
+            self.assertEqual(len(proxy_requests), 0, "ambient proxy received internal traffic")
+            self.assertTrue(target == [(path, bearer)], "expected authenticated direct request")
+
+    def test_account_rejects_unacceptable_html(self):
+        self.start(enabled=False)
+        for accept, spa in (
+            ("application/json, TEXT/HTML;q=0", False),
+            ("text/html; charset=utf-8; Q=0.000, */*", False),
+            ("text/html;q=0.5", True),
+            ("text/html, application/json", False),
+            ("text/html, application/json;q=0", True),
+            ("application/json; note=text/html", False),
+        ):
+            with self.subTest(accept=accept):
+                headers, body = self.request("GET", "/auth/github/account", 200, accept=accept)
+                self.assertIn("Accept", headers["Vary"])
+                self.assertEqual(body, b"index.html" if spa else b"host GET /auth/github/account")
 
     def test_worker_methods_body_limit_and_internal_isolation(self):
         self.start()

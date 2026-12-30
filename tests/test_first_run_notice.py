@@ -246,42 +246,88 @@ class EntrypointTests(EntrypointFixture):
         self.assertFalse(self.calls.exists())
         self.assertFalse(list(outside.iterdir()))
 
-    def test_sigterm_reaches_migration_and_exec_server(self):
+    def install_signal_fixture(self):
         self.stub("pm-host", """
 set -eu
 if [[ ${1:-} == --migrate ]]; then
     [[ -z ${PROOFMESH_RUST_HOST_TOKEN:-} ]]
-    [[ $BLOCK == migrate ]] || exit 0
+    [[ $BLOCK != serve ]] || exit 0
 else
     [[ $BLOCK == serve && -n $PROOFMESH_RUST_HOST_TOKEN ]]
 fi
 exec "$TEST_PYTHON" - <<'PYTHON'
-import os, signal, sys
-signal.signal(signal.SIGTERM, lambda *args: sys.exit(42))
+import os, signal
+# The exit status acknowledges TERM. Avoid re-entering buffered stdout if
+# the signal arrives before the readiness write has fully returned.
+signal.signal(signal.SIGTERM, lambda *args: os._exit(42))
+signal.alarm(20)
 print(os.getpid(), flush=True)
 signal.pause()
 PYTHON
 """)
+
+    def test_sigterm_during_spawn_and_wait_is_acknowledged_and_reaped(self):
+        self.install_signal_fixture()
+        # Hold Popen open after the child installs its handler. Inject a real
+        # TERM before the constructor returns, or inside the first wait call.
+        self.stub("python", """
+cd "$(dirname "$TEST_START")"
+exec "$TEST_PYTHON" - <<'PYTHON'
+import os, signal, subprocess, sys
+import start
+
+class SynchronizedChild(subprocess.Popen):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, stdout=subprocess.PIPE, **kwargs)
+        global child
+        child = self
+        if int(self.stdout.readline()) != self.pid:
+            sys.exit("migration failed to signal readiness")
+        if os.environ["BLOCK"] == "spawn":
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    def wait(self, *args, **kwargs):
+        if os.environ["BLOCK"] == "wait" and not getattr(self, "sent", False):
+            self.sent = True
+            os.kill(os.getpid(), signal.SIGTERM)
+        return super().wait(*args, **kwargs)
+
+subprocess.Popen = SynchronizedChild
+try:
+    start.main()
+finally:
+    # Check that the launcher itself collected the acknowledgement exit code.
+    if child.returncode != 42:
+        child.kill()
+        child.wait()
+        sys.exit("migration did not acknowledge SIGTERM and get reaped")
+PYTHON
+""")
         state = self.root / "private state"
-        for phase in ("migrate", "serve"):
-            env = {**self.env, **self.host, "PROOFMESH_STATE_DIR": str(state),
-                   "PROOFMESH_RUST_HOST_TOKEN": "ignored", "BLOCK": phase}
-            with self.subTest(phase=phase), subprocess.Popen(
-                ["bash", str(ENTRYPOINT)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                env=env, start_new_session=True,
-            ) as proc:
-                try:
-                    self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
-                    pid = int(proc.stdout.readline())
-                    if phase == "serve":
-                        self.assertEqual(pid, proc.pid)
-                    proc.terminate()
-                    proc.communicate(timeout=5)
-                    self.assertEqual(proc.returncode, 143 if phase == "migrate" else 42)
-                    self.assertEqual((state / "host.token").exists(), phase == "serve")
-                finally:
-                    if proc.poll() is None:
-                        os.killpg(proc.pid, signal.SIGKILL)
+        for phase in ("spawn", "wait"):
+            env = {**self.host, "PROOFMESH_RUST_HOST_TOKEN": "ignored", "BLOCK": phase}
+            with self.subTest(phase=phase):
+                with self.assertRaises(subprocess.CalledProcessError) as error:
+                    self.run_entrypoint(env, state)
+                self.assertEqual(error.exception.returncode, 143)
+                self.assertFalse((state / "host.token").exists())
+
+    def test_sigterm_reaches_exec_server(self):
+        self.install_signal_fixture()
+        state = self.root / "private state"
+        env = {**self.env, **self.host, "PROOFMESH_STATE_DIR": str(state), "BLOCK": "serve"}
+        with subprocess.Popen(["bash", str(ENTRYPOINT)], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=env, start_new_session=True) as proc:
+            try:
+                self.assertTrue(select.select([proc.stdout], [], [], 15)[0])
+                self.assertEqual(int(proc.stdout.readline()), proc.pid)
+                proc.terminate()
+                proc.communicate(timeout=15)
+                self.assertEqual(proc.returncode, 42)
+                self.assertTrue((state / "host.token").exists())
+            finally:
+                if proc.poll() is None:
+                    os.killpg(proc.pid, signal.SIGKILL)
 
     def test_restart_keeps_credential_out_of_traces(self):
         state = self.root / "private state"

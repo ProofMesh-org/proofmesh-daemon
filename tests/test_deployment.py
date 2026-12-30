@@ -77,7 +77,10 @@ class DeploymentTests(unittest.TestCase):
         port, = web["ports"]
         self.assertEqual((port["host_ip"], str(port["published"]), port["target"], port["protocol"]),
                          ("127.0.0.1", "8080", 8080, "tcp"))
-        self.assertEqual(web["environment"], {"PROOFMESH_UPSTREAM": "host:8788", "PROOFMESH_VERIFIER_UPSTREAM": ""})
+        self.assertEqual(web["environment"], {
+            "PROOFMESH_UPSTREAM": "host:8788", "PROOFMESH_VERIFIER_UPSTREAM": "",
+            "NO_PROXY": "*", "no_proxy": "*",
+        })
         self.assertEqual(set(db["environment"]), {"POSTGRES_USER", "POSTGRES_DB", "POSTGRES_PASSWORD"})
         env = host["environment"]
         self.assertEqual(set(env), {

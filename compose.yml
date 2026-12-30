@@ -74,6 +74,9 @@ services:
     depends_on:
       - host
     environment:
+      # Caddy 必须直连 Host 与 Worker，避免向环境代理转发认证凭据。
+      NO_PROXY: "*"
+      no_proxy: "*"
       PROOFMESH_UPSTREAM: host:8788
       PROOFMESH_VERIFIER_UPSTREAM: ${PROOFMESH_VERIFIER_UPSTREAM:-}
     ports:

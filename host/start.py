@@ -10,17 +10,45 @@ import time
 from bootstrap import main as bootstrap, read_host_token, validate_state_path
 
 
+def run_migration():
+    # A signal may arrive after fork but before Popen returns the child handle.
+    # Defer shutdown until we can forward TERM and reap, including repeated stops.
+    requested = None
+
+    def request_stop(signum, frame):
+        nonlocal requested
+        if requested is None:
+            requested = signum
+
+    term = signal.signal(signal.SIGTERM, request_stop)
+    interrupt = signal.signal(signal.SIGINT, request_stop)
+    try:
+        if requested is not None:
+            sys.exit(128 + requested)
+        with subprocess.Popen(["pm-host", "--migrate"]) as child:
+            while requested is None:
+                try:
+                    child.wait(timeout=0.1)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            if requested is not None:
+                child.terminate()
+                child.wait()
+    finally:
+        signal.signal(signal.SIGINT, interrupt)
+        signal.signal(signal.SIGTERM, term)
+    if requested is not None:
+        sys.exit(128 + requested)
+    return child.returncode
+
+
 def migrate(wait):
     deadline = time.monotonic() + wait
     while True:
         # The retry deadline never interrupts an in-flight migration. An explicit
         # container stop does, and must never fall through to bootstrap or serve.
-        with subprocess.Popen(["pm-host", "--migrate"]) as child:
-            try:
-                status = child.wait()
-            except SystemExit:
-                child.terminate()
-                raise
+        status = run_migration()
         if status == 0:
             return
         if status != 3:

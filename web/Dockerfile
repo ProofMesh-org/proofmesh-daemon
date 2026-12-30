@@ -64,6 +64,11 @@ COPY --chmod=0555 <<'SH' /usr/local/bin/web-entrypoint.sh
 set -eu
 umask 077
 
+# Caddy forwards credentials to internal services only. Docker can inject
+# client proxy settings even for standalone runs or explicit env overrides.
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+export NO_PROXY='*' no_proxy='*'
+
 mkdir -p /tmp/caddy/config /tmp/caddy/data
 
 validate_upstream() {
@@ -163,7 +168,13 @@ COPY --chmod=0444 <<'CADDY' /etc/caddy/Caddyfile
 	@accountPage {
 		path /auth/github/account
 		method GET
-		header_regexp Accept (?i)text/html
+		# Match the Host's prefers_html: ignore q=0 items and prefer explicit JSON.
+		expression `{http.request.header.Accept}.split(',').exists(item,
+			item.matches(r'(?i)^\s*text/html\s*(;|$)') &&
+			!item.matches(r'(?i);\s*q\s*=\s*0(\.0*)?\s*(;|$)')) &&
+			!{http.request.header.Accept}.split(',').exists(item,
+			item.matches(r'(?i)^\s*application/json\s*(;|$)') &&
+			!item.matches(r'(?i);\s*q\s*=\s*0(\.0*)?\s*(;|$)'))`
 	}
 	@authOther path /auth /auth/*
 	# Host-owned API and root installer redirects ONLY. Dead /client.pyz*,
@@ -214,8 +225,8 @@ COPY --chmod=0444 <<'CADDY' /etc/caddy/Caddyfile
 		}
 
 		# Same-origin split on /auth/github/account:
-		#   GET with Accept: *text/html* -> SPA /index.html (no-store + Vary: Accept)
-		#   POST or non-HTML GET         -> Host upstream (64 KiB cap + no-store + Vary: Accept)
+		#   GET accepting HTML without JSON -> SPA /index.html (no-store + Vary: Accept)
+		#   POST or other GET              -> Host upstream (64 KiB cap + no-store + Vary: Accept)
 		handle @accountPage {
 			route {
 				header Cache-Control "no-store"

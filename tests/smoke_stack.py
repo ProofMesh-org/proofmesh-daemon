@@ -198,11 +198,13 @@ def check_containers(compose, env, project, token):
             raise SmokeError(f"could not inspect {service}") from None
 
 
-def check_logs(compose, token, first):
+def check_logs(compose, token, db_password, first):
     # Probe traffic carries the bearer, so inspect all three logs afterwards.
     for service in ("host", "web", "db"):
         logs = compose(f"{service} logs", "logs", "--no-color", "--no-log-prefix", service)
         output = logs.stdout + logs.stderr
+        # The random hex password is URL-safe and appears verbatim in the DSN.
+        require(db_password not in output, f"{service} logs disclosed database credentials")
         expected = int(first and service == "host")
         require(output.count(token) == expected and output.splitlines().count(token) == expected,
                 f"unexpected {service} token disclosure count")
@@ -305,7 +307,7 @@ def main():
         check_containers(compose, env, project, token)
         host("pm-host", "--check-migrations", timeout=30)
         runtime = check_web(int(port), token.decode("ascii"))
-        check_logs(compose, token, previous is None)
+        check_logs(compose, token, env["POSTGRES_PASSWORD"].encode(), previous is None)
         require(runtime.get("commit") == pins["engine_commit"], "running Host commit does not match pins")
         if "version" in pins:
             require(runtime.get("version") == pins["version"], "unexpected baseline Host version")
