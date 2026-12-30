@@ -230,7 +230,11 @@ jobs:
             --build-arg DAEMON_VERSION="$GITHUB_SHA" \
             --build-arg ENGINE_COMMIT="$(git -C engine-old rev-parse HEAD)" \
             --tag proofmesh-daemon:host-upgrade-from engine-old
+          # Pin a historical Caddy 2.10 multi-arch digest whose binary carries
+          # cap_net_bind_service=ep (Caddy 2.11+ dropped the effective bit to =p),
+          # so the rollback test genuinely exercises pre-#25 exec compatibility.
           docker buildx build --load --file daemon/tests/fixtures/web.Dockerfile.pre25 \
+            --build-arg CADDY_IMAGE=caddy:2.10-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d \
             --build-arg DAEMON_VERSION="$GITHUB_SHA" \
             --build-arg WEB_VERSION=ci-pre25 --build-arg WEB_COMMIT="$(git -C web-old rev-parse HEAD)" \
             --tag proofmesh-daemon:web-upgrade-from web-old
