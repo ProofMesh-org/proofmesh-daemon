@@ -249,5 +249,5 @@ jobs:
           PROOFMESH_ROLLBACK_WEB_IMAGE: proofmesh-daemon:web-upgrade-from
         run: |
           export PROOFMESH_EXPECTED_SCHEMA
-          PROOFMESH_EXPECTED_SCHEMA="$(jq -er '[.migrations[].version] | max' engine-src/proofmesh/schema/sql/manifest.json)"
+          PROOFMESH_EXPECTED_SCHEMA="$(python3 -c 'import json,pathlib,re; m=pathlib.Path("engine-src/proofmesh/schema/sql/manifest.json"); d=json.loads(m.read_text()); vs=[int(x["version"]) for x in d.get("migrations",[])] or [int(re.match(r"^(\d+)-",p.name).group(1)) for p in (m.parent/"migrations").glob("*.sql")]; print(max(vs))')"
           python3 daemon/tests/smoke_stack.py

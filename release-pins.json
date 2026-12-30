@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "engine_commit": "26f8a7b112577c90af21d2e0f0ade6929faf71b7",
-  "web_commit": "cefbf8a3a171e4e8f193cf9fde67f3d66a9a0bb0",
-  "verifier_commit": "d258e5fa7f8dfa8b136eef2628e5ff3f56cf0463",
-  "client_commit": "82182d121710d9cce62f9db771c4dc6a6eb5a556"
+  "engine_commit": "5fc983d388d41539d0f213dc3baed04148f6d54f",
+  "web_commit": "67090b7324965ec04b667b44a57d4656e32302e3",
+  "verifier_commit": "066fdd166d8c0d1e2308b74af3d3081adbe96bdd",
+  "client_commit": "19b4ddb813d9fea4520eedb189d83a59fc3b8afe"
 }
