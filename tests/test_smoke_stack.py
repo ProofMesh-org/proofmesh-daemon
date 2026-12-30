@@ -86,3 +86,23 @@ class SmokeGuardTests(unittest.TestCase):
                 self.mounts[name].clear()
             self.mounts["host"].clear()
             self.reject(smoke.check_containers, *args)
+
+    def test_web_cap_add_accepts_docker_cap_prefix_and_rejects_extra_caps(self):
+        def inspect_caps(web_caps):
+            def _inspect(args, **kwargs):
+                self.assertEqual(args[:2], ["docker", "inspect"])
+                return json.dumps([{
+                    "Config": {"Env": self.environment[self.service]},
+                    "Mounts": self.mounts[self.service],
+                    "HostConfig": {"CapAdd": web_caps if self.service == "web" else []},
+                    "State": {"Health": {"Status": "healthy"}},
+                }]).encode()
+            return _inspect
+
+        args = self.compose, {}, "test", self.token
+        for valid in (["NET_BIND_SERVICE"], ["CAP_NET_BIND_SERVICE"]):
+            with patch("smoke_stack.subprocess.check_output", inspect_caps(valid)):
+                smoke.check_containers(*args)
+        for invalid in ([], ["CAP_NET_BIND_SERVICE", "CAP_SYS_ADMIN"]):
+            with patch("smoke_stack.subprocess.check_output", inspect_caps(invalid)):
+                self.reject(smoke.check_containers, *args)

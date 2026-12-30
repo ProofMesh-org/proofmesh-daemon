@@ -191,11 +191,12 @@ def check_containers(compose, env, project, token):
             host_config = info["HostConfig"]
             mounts = info["Mounts"]
             require(info["State"]["Health"]["Status"] == "healthy", f"{service} unhealthy")
+            caps = {str(cap).removeprefix("CAP_") for cap in (host_config.get("CapAdd") or [])}
             if service == "web":
-                require("NET_BIND_SERVICE" in (host_config.get("CapAdd") or []),
-                        "Web must retain NET_BIND_SERVICE for historical image rollback")
+                require(caps == {"NET_BIND_SERVICE"},
+                        f"Web must retain only NET_BIND_SERVICE for historical image rollback: {host_config.get('CapAdd')!r}")
             else:
-                require(not host_config.get("CapAdd"), f"{service} unexpectedly gained capabilities")
+                require(not caps, f"{service} unexpectedly gained capabilities: {host_config.get('CapAdd')!r}")
             require(not any(re.match(r"(PROOFMESH_RUST_HOST_TOKEN|PROOFMESH_TOKEN|"
                                      r"PM_VERIFY_WORKER_TOKEN(_FILE)?|PM_DRAFT_PAT)=", item)
                             for item in config["Env"]), f"{service} unexpected credential variable")
