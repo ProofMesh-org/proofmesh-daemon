@@ -4,10 +4,10 @@
 #   --build-arg ENGINE_COMMIT="$(git -C ../ProofMesh rev-parse HEAD)" \
 #   -t proofmesh-daemon:host-local ../ProofMesh
 
-ARG RUST_VERSION=1.95
-ARG PYTHON_VERSION=3.12
+ARG RUST_IMAGE=rust:1.95-slim-bookworm@sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082
+ARG PYTHON_IMAGE=python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 
-FROM rust:${RUST_VERSION}-slim-bookworm AS control-plane
+FROM ${RUST_IMAGE} AS control-plane
 WORKDIR /src/rust
 # Cargo 需要完整的工作区成员。pm-data 编译时嵌入 schema_bundle.json
 # 以及 Engine 根目录下的迁移 SQL 与 verifier 契约，保留 include_str! 的相对路径。
@@ -21,7 +21,7 @@ ARG CARGO_BUILD_JOBS=4
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     PROOFMESH_BUILD_COMMIT="$ENGINE_COMMIT" cargo build --locked --release -p pm-host
 
-FROM python:${PYTHON_VERSION}-slim AS runtime
+FROM ${PYTHON_IMAGE} AS runtime
 ARG ENGINE_COMMIT=unknown
 ARG DAEMON_VERSION=dev
 LABEL org.opencontainers.image.title="ProofMesh Host" \
@@ -35,7 +35,7 @@ RUN useradd --uid 1000 --create-home --shell /usr/sbin/nologin proofmesh && \
     install -d -m 0755 /opt/proofmesh/host
 COPY --from=control-plane /src/rust/target/release/pm-host /usr/local/bin/pm-host
 COPY --from=daemon --chmod=0755 host/entrypoint.sh /usr/local/bin/proofmesh-host-entrypoint
-COPY --from=daemon --chmod=0644 host/bootstrap.py host/healthcheck.py /opt/proofmesh/host/
+COPY --from=daemon --chmod=0644 host/start.py host/bootstrap.py host/healthcheck.py /opt/proofmesh/host/
 
 ENV PROOFMESH_STATE_DIR=/state RUST_LOG=info
 USER 1000:1000

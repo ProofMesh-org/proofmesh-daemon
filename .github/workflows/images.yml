@@ -65,11 +65,14 @@ jobs:
           version="$(jq -er '.version | select(type == "string" and length > 0)' web-src/package.json)"
           # GHCR requires a lowercase repository name; the org name is not.
           owner="$(printf '%s' '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
-          echo "full_commit=${full_commit}" >> "$GITHUB_OUTPUT"
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
-          echo "commit=${commit}" >> "$GITHUB_OUTPUT"
-          echo "owner=${owner}" >> "$GITHUB_OUTPUT"
-          echo "image=ghcr.io/${owner}/proofmesh-daemon" >> "$GITHUB_OUTPUT"
+          [[ "$version" =~ ^[0-9A-Za-z.+-]+$ ]]
+          {
+            echo "full_commit=${full_commit}"
+            echo "version=${version}"
+            echo "commit=${commit}"
+            echo "owner=${owner}"
+            echo "image=ghcr.io/${owner}/proofmesh-daemon"
+          } >> "$GITHUB_OUTPUT"
 
   build:
     name: build (${{ matrix.arch }})
@@ -191,6 +194,7 @@ jobs:
             echo "- Web ${WEB_VERSION} (${WEB_COMMIT})"
             echo "- Daemon ${GITHUB_SHA}"
             echo "- linux/amd64, linux/arm64"
+            # shellcheck disable=SC2016 # Markdown code spans.
             printf '\n`PROOFMESH_WEB_IMAGE=%s@%s`\n' "$IMAGE" "$index_digest"
           } >> "$GITHUB_STEP_SUMMARY"
 

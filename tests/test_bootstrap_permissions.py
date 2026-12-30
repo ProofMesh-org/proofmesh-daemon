@@ -10,6 +10,7 @@ tightening it afterwards would expose the secret for that instant.
 """
 
 import importlib.util
+import io
 import os
 import stat
 import subprocess
@@ -70,7 +71,7 @@ class BootstrapPermissionTests(unittest.TestCase):
         path, token = BOOTSTRAP.ensure_host_token(self.state)
         self.assertIsNotNone(token)
         self.assertEqual(path, self.state / "host.token")
-        self.assertEqual(token, path.read_text(encoding="utf-8").strip())
+        self.assertTrue(token == path.read_text(encoding="utf-8").strip())
         self.assertEqual(self.state.stat().st_mode & 0o777, 0o700)
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.names(), ["host.token"])
@@ -252,6 +253,15 @@ class BootstrapAdversarialTests(unittest.TestCase):
         self.assertEqual(path.stat().st_ino, before.st_ino)
         self.assertEqual(path.stat().st_mtime_ns, before.st_mtime_ns)
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+    def test_partial_read_never_returns_a_truncated_token(self):
+        path = self.state / "host.token"
+        path.write_bytes(b"fixture-token")
+        path.chmod(0o600)
+        with mock.patch.object(BOOTSTRAP.os, "fdopen", return_value=io.BytesIO(b"fixture")):
+            with self.assertRaises(ValueError):
+                BOOTSTRAP.read_host_token(self.state)
+        self.assertEqual(path.read_bytes(), b"fixture-token")
 
     def test_bad_contents_are_rejected_without_repair(self):
         path = self.state / "host.token"

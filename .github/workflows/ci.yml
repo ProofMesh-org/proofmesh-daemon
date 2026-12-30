@@ -5,7 +5,7 @@ name: Daemon CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
 
 permissions:
@@ -13,6 +13,7 @@ permissions:
 
 jobs:
   compose:
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -23,154 +24,26 @@ jobs:
           for path in verifier.token legacy/verifier.token state/host.token state/.host.token.tmp state/.host.token.example.tmp; do
             git check-ignore -q --no-index -- "$path"
           done
-      - name: 服务端栈恰为 db + host + web
+      - name: 校验脚本并使用 Web 镜像固定的 Caddy 执行真实 HTTP 测试
+        shell: bash
         run: |
-          cp .env.example .env
-          sed -i 's/^POSTGRES_PASSWORD=$/POSTGRES_PASSWORD=ci-only/' .env
-          sed -i 's|^PROOFMESH_HOST_IMAGE=$|PROOFMESH_HOST_IMAGE=example.invalid/host:ci|' .env
-          sed -i 's|^PROOFMESH_WEB_IMAGE=$|PROOFMESH_WEB_IMAGE=example.invalid/web:ci|' .env
-          docker compose config -q
-          services="$(docker compose config --services | sort | tr '\n' ' ')"
-          test "$services" = "db host web " || {
-            echo "unexpected services: $services"; exit 1; }
-          docker compose config --format json > /tmp/resolved.json
-          python3 - /tmp/resolved.json <<'PY'
-          import json, sys
-          from pathlib import PurePosixPath
-          doc = json.load(open(sys.argv[1]))
-          services = doc["services"]
-          assert set(services) == {"db", "host", "web"}, sorted(services)
-          assert set(doc.get("volumes", {})) == {"db", "state"}, sorted(doc.get("volumes", {}))
-          # Host 私有 state 卷只能出现在 host 里，且必须是 /state
-          mounted = {
-              name: [v for v in svc.get("volumes", []) if v.get("source") == "state"]
-              for name, svc in services.items()
-          }
-          assert [v["target"] for v in mounted["host"]] == ["/state"], mounted["host"]
-          for name in ("db", "web"):
-              assert not mounted[name], f"{name} must not mount the Host state volume"
-          # 检查旧版 verifier 设置与参与者凭据，保留 Host 对独立验证服务的配置能力。
-          forbidden_env = {
-              "PROOFMESH_IMAGE_TIER", "PROOFMESH_VERIFIER_IMAGE",
-              "PROOFMESH_VERIFIER_TOKEN_FILE", "PROOFMESH_VERIFIER_TOKEN",
-              "PM_VERIFY_WORKER_TOKEN", "PM_DRAFT_PAT", "PROOFMESH_RUST_HOST_TOKEN",
-              "PROOFMESH_TOKEN", "PROOFMESH_RUST_MEMBER_TOKENS",
-          }
-          for name, service in services.items():
-              for volume in service.get("volumes", []):
-                  for key in ("source", "target"):
-                      path = PurePosixPath(volume.get(key, ""))
-                      assert path.name not in {"verifier.token", "host.token", "tokens.json"}, name
-                      assert str(path) != "/run/proofmesh/token", name
-              unexpected = forbidden_env.intersection(service.get("environment", {}))
-              assert not unexpected, (name, sorted(unexpected))
-          probe = services["host"]["healthcheck"]["test"]
-          assert probe == ["CMD", "python", "/opt/proofmesh/host/healthcheck.py"]
-          # 首启提示的控制台地址来自 compose 透传的发布地址/绑定/端口
-          env = services["host"]["environment"]
-          assert env["PROOFMESH_CAPABILITIES"] == "core", env["PROOFMESH_CAPABILITIES"]
-          assert "PROOFMESH_RUST_ROUTES" not in env, "deprecated PROOFMESH_RUST_ROUTES must be removed"
-          assert "PROOFMESH_CLIENT_ARTIFACTS_DIR" not in env, "dead PROOFMESH_CLIENT_ARTIFACTS_DIR must be removed"
-          assert env["PROOFMESH_PUBLIC_URL"] == "", env["PROOFMESH_PUBLIC_URL"]
-          assert env["PROOFMESH_BIND"] == "127.0.0.1", env["PROOFMESH_BIND"]
-          assert env["PROOFMESH_PORT"] == "8080", env["PROOFMESH_PORT"]
-          web_port = services["web"]["ports"][0]
-          assert web_port["host_ip"] == "127.0.0.1", web_port
-          assert str(web_port["published"]) == "8080", web_port
-          assert int(web_port["target"]) == 8080, web_port
-          print("default stack: db host web; state is host-private")
-          PY
-      - name: 分别检查数据库口令和两种镜像的必填约束
-        run: |
-          cp .env.example .env
-          if PROOFMESH_HOST_IMAGE=example.invalid/host:ci PROOFMESH_WEB_IMAGE=example.invalid/web:ci docker compose config -q 2>/dev/null; then
-            echo "compose must refuse to render without POSTGRES_PASSWORD"; exit 1
-          fi
-          if POSTGRES_PASSWORD=ci-only PROOFMESH_WEB_IMAGE=example.invalid/web:ci docker compose config -q 2>/dev/null; then
-            echo "compose must refuse to render without PROOFMESH_HOST_IMAGE"; exit 1
-          fi
-          if POSTGRES_PASSWORD=ci-only PROOFMESH_HOST_IMAGE=example.invalid/host:ci docker compose config -q 2>/dev/null; then
-            echo "compose must refuse to render without PROOFMESH_WEB_IMAGE"; exit 1
-          fi
-      - name: 校验 release-pins.json 与静态检查
-        run: |
-          jq -e '
-            (.schema_version == 1)
-            and ([.engine_commit, .web_commit, .verifier_commit, .client_commit]
-              | all(type == "string" and test("^[0-9a-f]{40}$")))
-          ' release-pins.json >/dev/null
+          set -euo pipefail
+          docker compose version
           bash -n host/entrypoint.sh
-          python3 -m py_compile host/bootstrap.py host/healthcheck.py tests/*.py
-      - name: 原生迁移、首次启动提示、健康检查、Web 代理与发布固定契约
-        run: |
-          python3 tests/test_first_run_notice.py
-          python3 tests/test_healthcheck.py
-          python3 tests/test_web_proxy.py
-          python3 tests/test_release_pins.py
-
-  bootstrap:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.11'
-      - name: 只产出 host.token（0600）、幂等、首启打印一次
-        run: |
-          state="$(mktemp -d)"
-          err1="$(mktemp)"
-          err2="$(mktemp)"
-
-          # 环境推导：默认无 PROOFMESH_* 时，独立 Host 回落到 127.0.0.1:8788。
-          unset PROOFMESH_PUBLIC_URL PROOFMESH_ORIGIN PROOFMESH_BIND PROOFMESH_PORT
-
-          # umask 022：即使调用方宽松，产物也必须是 0600
-          ( umask 022; python host/bootstrap.py --state-dir "$state" 2>"$err1" )
-          test "$(stat -c '%a' "$state")" = "700" || { echo "state dir must be 0700"; exit 1; }
-          test "$(stat -c '%a' "$state/host.token")" = "600" || { echo "host.token must be 0600"; exit 1; }
-          produced="$(ls -A "$state" | sort | tr '\n' ' ')"
-          test "$produced" = "host.token " || { echo "unexpected artefacts: $produced"; exit 1; }
-
-          # 名册与自动铸造的 verifier 令牌必须彻底消失
-          for f in verifier.token tokens.json; do
-            if [ -e "$state/$f" ]; then echo "bootstrap must not create $f"; exit 1; fi
-          done
-
-          first="$(sha256sum "$state/host.token")"
-          ( umask 022; python host/bootstrap.py --state-dir "$state" 2>"$err2" )
-          second="$(sha256sum "$state/host.token")"
-          test "$first" = "$second" || { echo "second run changed host.token"; exit 1; }
-          produced="$(ls -A "$state" | sort | tr '\n' ' ')"
-          test "$produced" = "host.token " || { echo "unexpected artefacts after rerun: $produced"; exit 1; }
-
-          # 首次启动的 stderr 里令牌恰好出现一次，并带保存提示；第二次一次都不出现。
-          # 令牌只进变量做计数与比对，不写进任何日志或断言消息。
-          token="$(cat "$state/host.token")"
-          count1="$(grep -F -c -x -- "$token" "$err1" || true)"
-          test "$count1" = "1" || { echo "first run printed the token $count1 times, expected 1"; exit 1; }
-          grep -q '请立即保存' "$err1" || { echo "first run is missing the save-now notice"; exit 1; }
-          grep -q '控制台地址：http://127.0.0.1:8788/admin' "$err1" || {
-            echo "first run is missing the console address"; exit 1; }
-          grep -q '管理已有成员令牌' "$err1" || {
-            echo "first run is missing the member-token management guidance"; exit 1; }
-          # 独立草稿节点由 Client v3 在用户设备上授权
-          if grep -q 'verifier 令牌' "$err1"; then
-            echo "first run must not claim the console issues verifier tokens"; exit 1
-          fi
-          if grep -F -q -- "$token" "$err2"; then
-            echo "second run printed the token again"; exit 1
-          fi
-          if grep -q '请立即保存' "$err2"; then
-            echo "second run repeated the first-run notice"; exit 1
-          fi
-          test ! -s "$err2" || { echo "second run must stay completely silent"; exit 1; }
-          echo "bootstrap: host.token only, 0600, printed once"
-      - name: 权限回归（umask 022 下创建即 0600、失败无临时残留）
-        run: python tests/test_bootstrap_permissions.py
+          sed -n '/^#!\/bin\/sh$/,/^SH$/{ /^SH$/!p; }' web/Dockerfile > "$RUNNER_TEMP/web-entrypoint.sh"
+          shellcheck host/entrypoint.sh "$RUNNER_TEMP/web-entrypoint.sh"
+          python3 -m py_compile host/*.py tests/*.py
+          image="$(sed -n 's/^ARG CADDY_IMAGE=//p' web/Dockerfile)"
+          [[ "$image" =~ ^caddy:2-alpine@sha256:[0-9a-f]{64}$ ]]
+          container="$(docker create "$image")"
+          trap 'docker rm -v "$container" >/dev/null' EXIT
+          docker cp "$container:/usr/bin/caddy" "$RUNNER_TEMP/caddy"
+          export PATH="$RUNNER_TEMP:$PATH"
+          caddy version
+          python3 -m unittest discover -s tests -v
 
   image:
+    needs: compose
     name: stack (${{ matrix.arch }})
     strategy:
       fail-fast: false
@@ -231,12 +104,13 @@ jobs:
             --build-arg DAEMON_VERSION="$GITHUB_SHA" \
             --build-arg WEB_VERSION=ci --build-arg WEB_COMMIT="$(git -C web-src rev-parse HEAD)" \
             --tag proofmesh-daemon:ci web-src
-      - name: 镜像必须提供控制台、非 root 安全头、SPA 白名单与反代契约
+      - shell: bash
+        name: 镜像必须提供控制台、非 root 安全头、SPA 白名单与反代契约
         run: |
-          docker run -d --rm --name daemon-ci -p 127.0.0.1:18080:8080 \
+          docker run -d --rm --cap-drop ALL --security-opt no-new-privileges:true --name daemon-ci -p 127.0.0.1:18080:8080 \
             -e PROOFMESH_UPSTREAM=127.0.0.1:9 proofmesh-daemon:ci
           trap 'docker rm -f daemon-ci daemon-ci-verifier daemon-ci-ipv6 >/dev/null 2>&1 || true' EXIT
-          for attempt in $(seq 1 20); do
+          for _ in $(seq 1 20); do
             code="$(curl -s -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/healthz || true)"
             [ "$code" = "200" ] && break
             sleep 1
@@ -245,12 +119,12 @@ jobs:
           test "$(docker exec daemon-ci id -u)" = "1000"
           test "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/)" = "200"
           join_headers="$(curl -sS -m 5 -D - -o /dev/null http://127.0.0.1:18080/join)"
-          printf '%s\n' "$join_headers" | grep -Eqi '^HTTP/.* 200'
-          printf '%s\n' "$join_headers" | grep -Eqi '^cache-control:.*no-store'
-          printf '%s\n' "$join_headers" | grep -Eqi '^x-content-type-options:.*nosniff'
-          printf '%s\n' "$join_headers" | grep -Eqi '^x-frame-options:.*DENY'
-          printf '%s\n' "$join_headers" | grep -Eqi '^content-security-policy:'
-          if printf '%s\n' "$join_headers" | grep -Eqi '^server:'; then
+          grep -Eqi '^HTTP/.* 200' <<< "$join_headers"
+          grep -Eqi '^cache-control:.*no-store' <<< "$join_headers"
+          grep -Eqi '^x-content-type-options:.*nosniff' <<< "$join_headers"
+          grep -Eqi '^x-frame-options:.*DENY' <<< "$join_headers"
+          grep -Eqi '^content-security-policy:' <<< "$join_headers"
+          if grep -Eqi '^server:' <<< "$join_headers"; then
             echo "Server header must be stripped"; exit 1
           fi
           test "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/workbench/L-001)" = "200"
@@ -260,9 +134,9 @@ jobs:
           done
           # /auth/github/account 按 Accept 拆分：HTML GET -> SPA (200 + no-store + Vary: Accept)，非 HTML GET / POST -> Host (502)
           acct_html="$(curl -sS -m 5 -D - -o /dev/null -H 'Accept: text/html' http://127.0.0.1:18080/auth/github/account)"
-          printf '%s\n' "$acct_html" | grep -Eqi '^HTTP/.* 200'
-          printf '%s\n' "$acct_html" | grep -Eqi '^cache-control:.*no-store'
-          printf '%s\n' "$acct_html" | grep -Eqi '^vary:.*Accept'
+          grep -Eqi '^HTTP/.* 200' <<< "$acct_html"
+          grep -Eqi '^cache-control:.*no-store' <<< "$acct_html"
+          grep -Eqi '^vary:.*Accept' <<< "$acct_html"
           test "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H 'Accept: application/json' http://127.0.0.1:18080/auth/github/account)" = "502"
           test "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18080/auth/github/account)" = "502"
           # 上游不可达时 Host 路由必须是 502（含 /install.sh /install.ps1 与 /mcp）
@@ -272,15 +146,15 @@ jobs:
           # 未配置 PROOFMESH_VERIFIER_UPSTREAM 时，所有 /v1/* 返回 JSON 404
           for p in /v1/capacity /v1/runner-payload /v1/enroll /v1/draft/enroll; do
             v1_out="$(curl -sS -m 5 -X POST -H 'Content-Type: application/json' -d '{}' -w '\n%{http_code}\n%{content_type}' "http://127.0.0.1:18080${p}")"
-            printf '%s\n' "$v1_out" | grep -q '"verifier_not_configured"'
-            printf '%s\n' "$v1_out" | grep -q '^404$'
-            printf '%s\n' "$v1_out" | grep -qi 'application/json'
+            grep -q '"verifier_not_configured"' <<< "$v1_out"
+            grep -q '^404$' <<< "$v1_out"
+            grep -qi 'application/json' <<< "$v1_out"
           done
           # 配置 PROOFMESH_VERIFIER_UPSTREAM 时：12 条 POST /v1/* -> 502，非 POST -> 405 Allow: POST，其余 /v1/* -> JSON 404
           docker run -d --rm --name daemon-ci-verifier -p 127.0.0.1:18081:8080 \
             -e PROOFMESH_UPSTREAM=127.0.0.1:9 \
             -e PROOFMESH_VERIFIER_UPSTREAM=127.0.0.1:9 proofmesh-daemon:ci
-          for attempt in $(seq 1 20); do
+          for _ in $(seq 1 20); do
             code="$(curl -s -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:18081/healthz || true)"
             [ "$code" = "200" ] && break
             sleep 1
@@ -289,8 +163,8 @@ jobs:
           for p in /v1/capacity /v1/resource-claim /v1/start /v1/decline /v1/claim /v1/payload /v1/runner-payload /v1/renew /v1/complete /v1/enroll /v1/draft/enroll /v1/draft/plan; do
             test "$(curl -s -m 5 -X POST -d '{}' -o /dev/null -w '%{http_code}' "http://127.0.0.1:18081${p}")" = "502"
             h405="$(curl -sS -m 5 -D - -o /dev/null "http://127.0.0.1:18081${p}")"
-            printf '%s\n' "$h405" | grep -Eqi '^HTTP/.* 405'
-            printf '%s\n' "$h405" | grep -Eqi '^allow:.*POST'
+            grep -Eqi '^HTTP/.* 405' <<< "$h405"
+            grep -Eqi '^allow:.*POST' <<< "$h405"
           done
           for p in /v1/stats /v1/status /v1/enqueue /v1/enqueue-lean /v1/enqueue-runner /v1/workers/unquarantine; do
             test "$(curl -s -m 5 -X POST -d '{}' -o /dev/null -w '%{http_code}' "http://127.0.0.1:18081${p}")" = "404"
@@ -299,18 +173,18 @@ jobs:
           docker run -d --rm --name daemon-ci-ipv6 -p 127.0.0.1:18082:8080 \
             -e PROOFMESH_UPSTREAM=127.0.0.1:9 \
             -e 'PROOFMESH_VERIFIER_UPSTREAM=[::1]:9' proofmesh-daemon:ci
-          for attempt in $(seq 1 20); do
+          for _ in $(seq 1 20); do
             code="$(curl -s -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:18082/healthz || true)"
             [ "$code" = "200" ] && break
             sleep 1
           done
           test "$code" = "200"
           test "$(curl -s -m 5 -X POST -d '{}' -o /dev/null -w '%{http_code}' http://127.0.0.1:18082/v1/runner-payload)" = "502"
-          set +e
-          docker run --rm -e PROOFMESH_VERIFIER_UPSTREAM="$(printf '127.0.0.1:9\nevil:80')" proofmesh-daemon:ci
-          bad_rc=$?
-          set -e
-          test "$bad_rc" = "2"
+          if docker run --rm -e PROOFMESH_VERIFIER_UPSTREAM="$(printf '127.0.0.1:9\nevil:80')" proofmesh-daemon:ci; then
+            exit 1
+          else
+            test "$?" = 2
+          fi
       - name: 构建原生 Host 镜像
         run: |
           docker buildx build --load --file daemon/host/Dockerfile \

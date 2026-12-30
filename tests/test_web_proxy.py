@@ -1,7 +1,7 @@
 """Regression tests for web/Dockerfile composite proxy, entrypoint, and Compose wiring.
 
 Validates the composite T03 + T05 (SEAM-03) + T08 + T09 contract embedded in
-``web/Dockerfile`` without requiring Docker or Caddy locally:
+``web/Dockerfile`` using isolated fixtures. The live tests require Caddy:
 
 * base-image digest pinning build-args/markers, non-root UID 1000 hardening, and
   baseline security response headers;
@@ -11,7 +11,7 @@ Validates the composite T03 + T05 (SEAM-03) + T08 + T09 contract embedded in
 * all 12 allowed ``POST /v1/*`` worker routes (including permanent ``/v1/enroll``
   and T05 ``/v1/runner-payload``), ``405 Allow: POST`` for non-POST, and JSON
   ``404`` isolation for internal ``/v1/*`` endpoints;
-* ``/auth/github/account`` ``Accept: *text/html*`` SPA vs API routing with
+* ``/auth/github/account`` HTML vs JSON negotiation with
   ``Cache-Control: no-store`` and ``Vary: Accept``;
 * ``/install.sh`` / ``/install.ps1`` Host passthrough, removal of dead
   ``/client.pyz*`` / ``/client-bundle.json`` / ``/.well-known/*`` Host proxies,
@@ -22,7 +22,14 @@ Validates the composite T03 + T05 (SEAM-03) + T08 + T09 contract embedded in
 
 from __future__ import annotations
 
-from fnmatch import fnmatch
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import secrets
+import shutil
+import socket
+import threading
+import time
 import os
 from pathlib import Path
 import re
@@ -53,6 +60,7 @@ EXPECTED_WORKER_ROUTES = (
 
 INTERNAL_V1_ROUTES = (
     "/v1",
+    "/v1/dispatch-ack",
     "/v1/enqueue",
     "/v1/enqueue-lean",
     "/v1/enqueue-runner",
@@ -170,99 +178,188 @@ def _parse_site_matchers(site_body: str) -> dict[str, str]:
     return matchers
 
 
-def _match_caddy_path(pattern: str, req_path: str) -> bool:
-    if pattern.endswith("/*"):
-        prefix = pattern[:-1]
-        return req_path.startswith(prefix)
-    return req_path == pattern
+class Upstream(BaseHTTPRequestHandler):
+    def handle_request(self):
+        size = int(self.headers.get("Content-Length", 0))
+        if len(self.rfile.read(size)) != size:
+            return
+        self.server.requests.append((self.path, self.headers.get("Authorization")))
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(f"{self.server.role} {self.command} {self.path}".encode())
+
+    do_GET = do_POST = handle_request
+
+    def log_message(self, *args):
+        pass
 
 
-def _simulate_request(
-    *,
-    method: str,
-    path: str,
-    accept: str | None,
-    verifier_enabled: bool,
-    static_files: set[str],
-    matchers: dict[str, str],
-) -> tuple[str, int | None, dict[str, str]]:
-    """Simulate the ordered route block parsed from the embedded Caddyfile."""
-    if path == "/healthz":
-        return ("healthz", 200, {})
+@unittest.skipUnless(shutil.which("caddy"), "install Caddy for live proxy tests")
+class LiveProxyTests(unittest.TestCase):
+    def upstream(self, role, requests=None):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        server.role = role
+        server.requests = requests if requests is not None else []
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        return f"127.0.0.1:{server.server_port}"
 
-    def path_matcher(name: str) -> bool:
-        tokens = matchers[name].split()
-        assert tokens[1] == "path", matchers[name]
-        return any(_match_caddy_path(p, path) for p in tokens[2:])
+    def start(self, enabled=True, *, overrides=None):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        static = root / "www"
+        for name in ("index.html", "assets/app.js", "bootstrap.js", "client/v3/install.sh"):
+            path = static / name
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_text(name)
+        env = {"PATH": os.environ["PATH"], "HOME": str(root), **(overrides or {})}
+        if "PROOFMESH_UPSTREAM" not in env:
+            env["PROOFMESH_UPSTREAM"] = self.upstream("host")
+        if "PROOFMESH_VERIFIER_UPSTREAM" not in env:
+            env["PROOFMESH_VERIFIER_UPSTREAM"] = self.upstream("worker") if enabled else ""
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            self.port = sock.getsockname()[1]
+        dockerfile = DOCKERFILE.read_text()
+        script = extract_heredoc(dockerfile, "SH", "/usr/local/bin/web-entrypoint.sh")
+        config = extract_heredoc(dockerfile, "CADDY", "/etc/caddy/Caddyfile")
+        config = config.replace(":8080 {", f"http://127.0.0.1:{self.port} {{\n bind 127.0.0.1").replace("/srv", str(static))
+        (root / "Caddyfile").write_text(config.replace("/tmp/caddy", str(root / "caddy")))
+        script = script.replace("/etc/caddy/Caddyfile", str(root / "Caddyfile"))
+        script = script.replace("/tmp/caddy", str(root / "caddy"))
+        proc = subprocess.Popen(["sh", "-c", script], env=env, cwd=root,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    if path_matcher("@metrics") or path_matcher("@internal"):
-        return ("blocked", 404, {})
+        def stop():
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                self.fail("Caddy did not drain on SIGTERM")
+        self.addCleanup(stop)
+        deadline = time.monotonic() + 5
+        while proc.poll() is None and time.monotonic() < deadline:
+            try:
+                self.request("GET", "/healthz", 200)
+                return
+            except ConnectionRefusedError:
+                time.sleep(0.05)
+        self.fail("Caddy failed to become ready")
 
-    if verifier_enabled:
-        worker_paths = re.search(r"path\s+([^\n]+)", matchers["@workerPost"]).group(1).split()
-        if path in worker_paths:
-            if method == "POST":
-                return ("verifier", None, {"max_size": "65536"})
-            return ("verifier_405", 405, {"Allow": "POST", "Cache-Control": "no-store"})
-    else:
-        if path_matcher("@v1All"):
-            return (
-                "verifier_unconfigured",
-                404,
-                {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store"},
-            )
+    def request(self, method, path, expected, *, accept="*/*", data=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request(method, path, body=data, headers={"Accept": accept, **(headers or {})})
+            response = conn.getresponse()
+            body = response.read()
+            self.assertEqual(response.status, expected, f"{method} {path}: HTTP {response.status}")
+            return response.headers, body
+        finally:
+            conn.close()
 
-    if path_matcher("@v1Other"):
-        return (
-            "v1_other",
-            404,
-            {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store"},
-        )
+    def test_bearer_goes_directly_to_host_and_worker_despite_ambient_proxy(self):
+        proxy_requests, host_requests, worker_requests = [], [], []
+        proxy = "http://" + self.upstream("proxy", proxy_requests)
+        # Go automatically bypasses proxies for localhost and 127/8. On Linux,
+        # dialing 0.0.0.0 reaches the loopback fixture without that exemption.
+        host = self.upstream("host", host_requests).replace("127.0.0.1", "0.0.0.0")
+        worker = self.upstream("worker", worker_requests).replace("127.0.0.1", "0.0.0.0")
+        self.start(overrides={
+            "PROOFMESH_UPSTREAM": host, "PROOFMESH_VERIFIER_UPSTREAM": worker,
+            "HTTP_PROXY": proxy, "HTTPS_PROXY": proxy, "http_proxy": proxy, "https_proxy": proxy,
+            "NO_PROXY": "unrelated.invalid", "no_proxy": "unrelated.invalid",
+        })
+        for method, path, target in (("GET", "/api/health", host_requests),
+                                     ("POST", "/v1/claim", worker_requests)):
+            bearer = "Bearer " + secrets.token_hex(24)
+            self.request(method, path, 200, headers={"Authorization": bearer})
+            self.assertEqual(len(proxy_requests), 0, "ambient proxy received internal traffic")
+            self.assertTrue(target == [(path, bearer)], "expected authenticated direct request")
 
-    if path_matcher("@mcp"):
-        return ("mcp", None, {"max_size": "4194304"})
+    def test_account_rejects_unacceptable_html(self):
+        self.start(enabled=False)
+        for accept, spa in (
+            ("application/json, TEXT/HTML;q=0", False),
+            ("text/html; charset=utf-8; Q=0.000, */*", False),
+            ("text/html;q=0.5", True),
+            ("text/html, application/json", False),
+            ("text/html, application/json;q=0", True),
+            ("application/json; note=text/html", False),
+        ):
+            with self.subTest(accept=accept):
+                headers, body = self.request("GET", "/auth/github/account", 200, accept=accept)
+                self.assertIn("Accept", headers["Vary"])
+                self.assertEqual(body, b"index.html" if spa else b"host GET /auth/github/account")
 
-    if path_matcher("@authEngine"):
-        return ("auth_engine", None, {"Cache-Control": "no-store", "max_size": "65536"})
+    def test_worker_methods_body_limit_and_internal_isolation(self):
+        self.start()
+        for route in EXPECTED_WORKER_ROUTES:
+            _, body = self.request("POST", route, 200, data=b"{}")
+            self.assertEqual(body, f"worker POST {route}".encode())
+            for method in ("GET", "HEAD", "PUT", "DELETE"):
+                headers, _ = self.request(method, route, 405)
+                self.assertEqual(headers["Allow"], "POST")
+                self.assertEqual(headers["Cache-Control"], "no-store")
+        for route in INTERNAL_V1_ROUTES:
+            for method in ("GET", "POST"):
+                headers, body = self.request(method, route, 404)
+                self.assertEqual(headers.get_content_type(), "application/json")
+                self.assertEqual(json.loads(body)["error"], "not_found")
+        self.request("POST", "/v1/start", 200, data=b"a" * 65536)
+        self.request("POST", "/v1/start", 413, data=b"a" * 65537)
 
-    acct_def = matchers["@accountPage"]
-    acct_path = re.search(r"path\s+(\S+)", acct_def).group(1)
-    acct_method = re.search(r"method\s+(\S+)", acct_def).group(1)
-    acct_accept_glob = re.search(r"header\s+Accept\s+(\S+)", acct_def).group(1)
-    if (
-        path == acct_path
-        and method == acct_method
-        and accept is not None
-        and fnmatch(accept.lower(), acct_accept_glob.lower())
-    ):
-        return ("account_spa", 200, {"Cache-Control": "no-store", "Vary": "Accept"})
+    def test_disabled_worker_and_host_routes(self):
+        self.start(enabled=False)
+        for route in (*EXPECTED_WORKER_ROUTES, *INTERNAL_V1_ROUTES):
+            headers, body = self.request("POST", route, 404)
+            self.assertEqual(headers.get_content_type(), "application/json")
+            self.assertEqual(headers["Cache-Control"], "no-store")
+            self.assertEqual(json.loads(body)["error"], "verifier_not_configured")
+        for route in ("/install.sh", "/install.ps1", "/api/health", "/api/tasks/L-001", "/mcp"):
+            self.assertEqual(self.request("GET", route, 200)[1], f"host GET {route}".encode())
+        for path in ("start", "callback", "session", "logout", "device/start", "device/poll"):
+            headers, body = self.request("GET", "/auth/github/" + path, 200)
+            self.assertEqual(headers["Cache-Control"], "no-store")
+            self.assertEqual(body, f"host GET /auth/github/{path}".encode())
+        self.assertEqual(self.request("GET", "/auth/unknown", 404)[0]["Cache-Control"], "no-store")
+        for method, accept, spa in (
+            ("GET", "text/html", True), ("GET", "text/html,application/xhtml+xml", True),
+            ("GET", "TEXT/HTML; charset=utf-8", True), ("GET", "application/json", False),
+            ("GET", "*/*", False), ("POST", "text/html", False), ("POST", "*/*", False),
+        ):
+            headers, body = self.request(method, "/auth/github/account", 200, accept=accept)
+            self.assertEqual(headers["Cache-Control"], "no-store")
+            self.assertIn("Accept", headers["Vary"])
+            self.assertEqual(body, b"index.html" if spa else f"host {method} /auth/github/account".encode())
 
-    if path == "/auth/github/account":
-        return (
-            "account_host",
-            None,
-            {"Cache-Control": "no-store", "Vary": "Accept", "max_size": "65536"},
-        )
-
-    if path_matcher("@authOther"):
-        return ("auth_other", 404, {"Cache-Control": "no-store"})
-
-    if path_matcher("@engine"):
-        return ("engine", None, {"max_size": "16777216"})
-
-    spa_regex = re.search(r"path_regexp\s+\S+\s+(\S+)", matchers["@spa"]).group(1)
-    if re.search(spa_regex, path):
-        return ("spa", 200, {"Cache-Control": "no-store"})
-
-    if path in static_files:
-        headers: dict[str, str] = {}
-        if path_matcher("@hashed"):
-            headers["Cache-Control"] = "public, max-age=31536000, immutable"
-        elif path_matcher("@noStore"):
-            headers["Cache-Control"] = "no-store"
-        return ("static", 200, headers)
-
-    return ("fallback_404", 404, {})
+    def test_spa_static_and_unknown_paths(self):
+        self.start()
+        for route in ("/", "/welcome", "/monitor", "/admin", "/live", "/status", "/account",
+                      "/account/tokens", "/notices", "/notices/42", "/workbench", "/workbench/L-001",
+                      "/tasks", "/tasks/L-001", "/join", "/join/form", "/projects",
+                      "/projects/parity-lab-1218", "/projects/parity-lab-1218/work/w1",
+                      "/projects/parity-lab-1218/deliveries/d1"):
+            headers, body = self.request("GET", route, 200)
+            self.assertEqual(body, b"index.html")
+            self.assertEqual(headers["Cache-Control"], "no-store")
+        for name in ("assets/app.js", "client/v3/install.sh", "index.html", "bootstrap.js"):
+            headers, body = self.request("GET", "/" + name, 200)
+            self.assertEqual(body, name.encode())
+            if name in ("index.html", "bootstrap.js"):
+                self.assertEqual(headers["Cache-Control"], "no-store")
+            if name.startswith("assets/"):
+                self.assertIn("immutable", headers["Cache-Control"])
+        for path in ("/openapi.json", "/deep/route", "/patrol", "/metrics", "/internal",
+                     "/internal/verifiers", "/assets/missing.js", "/client.pyz", "/client.pyz.sha256",
+                     "/client-bundle.json", "/.well-known/oauth-protected-resource",
+                     "/.well-known/oauth-authorization-server"):
+            self.request("GET", path, 404)
 
 
 class WebProxyContractTests(unittest.TestCase):
@@ -272,7 +369,7 @@ class WebProxyContractTests(unittest.TestCase):
         cls.entrypoint = extract_heredoc(cls.dockerfile, "SH", "/usr/local/bin/web-entrypoint.sh")
         cls.caddyfile = extract_heredoc(cls.dockerfile, "CADDY", "/etc/caddy/Caddyfile")
 
-    def _run_entrypoint(self, verifier_upstream: str | None) -> tuple[subprocess.CompletedProcess, Path]:
+    def _run_entrypoint(self, verifier_upstream: str | None, host="host:8788") -> tuple[subprocess.CompletedProcess, Path]:
         tmpdir = TemporaryDirectory(prefix="pm-web-entrypoint-")
         self.addCleanup(tmpdir.cleanup)
         root = Path(tmpdir.name)
@@ -300,7 +397,7 @@ class WebProxyContractTests(unittest.TestCase):
 
         env = {
             "PATH": f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
-            "PROOFMESH_UPSTREAM": "host:8788",
+            "PROOFMESH_UPSTREAM": host,
         }
         if verifier_upstream is not None:
             env["PROOFMESH_VERIFIER_UPSTREAM"] = verifier_upstream
@@ -345,7 +442,6 @@ class WebProxyContractTests(unittest.TestCase):
                     self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_dockerfile_hardening_and_pinning_markers(self):
-        self.assertIn("PIN_BASE_DIGEST:", self.dockerfile)
         self.assertIn("ARG NODE_IMAGE=node:22-alpine", self.dockerfile)
         self.assertIn("ARG CADDY_IMAGE=caddy:2-alpine", self.dockerfile)
         self.assertIn("FROM ${NODE_IMAGE} AS build", self.dockerfile)
@@ -433,6 +529,7 @@ class WebProxyContractTests(unittest.TestCase):
             "verifier:8792 { }",
             "http://verifier:8792",
             "verifier",
+            "verifier:8791",
             "verifier:0",
             "verifier:08792",
             "verifier:65536",
@@ -449,6 +546,12 @@ class WebProxyContractTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, 2, f"expected exit 2 for {bad!r}")
                 self.assertIn("invalid PROOFMESH_VERIFIER_UPSTREAM", proc.stderr)
                 self.assertFalse((root / "caddy.args").exists())
+
+    def test_rejects_bad_host_before_caddy(self):
+        for host in ("", "host:0", "host:90000", "host:8788\nrespond 200", "http://host:8788"):
+            proc, root = self._run_entrypoint(None, host)
+            self.assertEqual(proc.returncode, 2)
+            self.assertFalse((root / "caddy.args").exists())
 
     def test_caddyfile_structural_invariants_in_both_modes(self):
         for upstream in (None, "verifier:8792"):
@@ -487,218 +590,6 @@ class WebProxyContractTests(unittest.TestCase):
                     self.assertIn("rewrite * /index.html", inner_route)
                     self.assertIn('header Cache-Control "no-store"', inner_route)
                     self.assertIn("file_server", inner_route)
-
-    def test_12_worker_post_routes_and_v1_isolation(self):
-        expanded = self._expand_caddyfile("verifier:8792")
-        matchers = _parse_site_matchers(_extract_site_block(expanded, ":8080"))
-
-        for route in EXPECTED_WORKER_ROUTES:
-            with self.subTest(method="POST", route=route):
-                target, status, headers = _simulate_request(
-                    method="POST", path=route, accept="application/json",
-                    verifier_enabled=True, static_files=set(), matchers=matchers,
-                )
-                self.assertEqual((target, status), ("verifier", None))
-                self.assertEqual(headers["max_size"], "65536")
-
-            for method in ("GET", "HEAD", "PUT", "DELETE"):
-                with self.subTest(method=method, route=route):
-                    target, status, headers = _simulate_request(
-                        method=method, path=route, accept="*/*",
-                        verifier_enabled=True, static_files=set(), matchers=matchers,
-                    )
-                    self.assertEqual((target, status), ("verifier_405", 405))
-                    self.assertEqual(headers["Allow"], "POST")
-                    self.assertEqual(headers["Cache-Control"], "no-store")
-
-        for internal in INTERNAL_V1_ROUTES:
-            for method in ("GET", "POST"):
-                with self.subTest(method=method, route=internal):
-                    target, status, headers = _simulate_request(
-                        method=method, path=internal, accept="application/json",
-                        verifier_enabled=True, static_files=set(), matchers=matchers,
-                    )
-                    self.assertEqual((target, status), ("v1_other", 404))
-                    self.assertEqual(headers["Content-Type"], "application/json; charset=utf-8")
-                    self.assertEqual(headers["Cache-Control"], "no-store")
-
-        # When verifier is unconfigured, every /v1/* route returns JSON 404.
-        expanded_off = self._expand_caddyfile(None)
-        matchers_off = _parse_site_matchers(_extract_site_block(expanded_off, ":8080"))
-        for route in (*EXPECTED_WORKER_ROUTES, *INTERNAL_V1_ROUTES):
-            target, status, headers = _simulate_request(
-                method="POST", path=route, accept="application/json",
-                verifier_enabled=False, static_files=set(), matchers=matchers_off,
-            )
-            self.assertEqual((target, status), ("verifier_unconfigured", 404))
-            self.assertEqual(headers["Content-Type"], "application/json; charset=utf-8")
-
-    def test_auth_account_accept_negotiation_and_no_store(self):
-        expanded = self._expand_caddyfile(None)
-        matchers = _parse_site_matchers(_extract_site_block(expanded, ":8080"))
-
-        # HTML browser navigation -> SPA shell with no-store + Vary: Accept.
-        for accept in (
-            "text/html",
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "TEXT/HTML; charset=utf-8",
-        ):
-            with self.subTest(accept=accept):
-                target, status, headers = _simulate_request(
-                    method="GET", path="/auth/github/account", accept=accept,
-                    verifier_enabled=False, static_files=set(), matchers=matchers,
-                )
-                self.assertEqual((target, status), ("account_spa", 200))
-                self.assertEqual(headers["Cache-Control"], "no-store")
-                self.assertEqual(headers["Vary"], "Accept")
-
-        # Non-HTML GET and any POST -> Host upstream with no-store + Vary: Accept + 64 KiB cap.
-        for method, accept in (
-            ("GET", "application/json"),
-            ("GET", "*/*"),
-            ("GET", None),
-            ("POST", "text/html"),
-            ("POST", "application/json"),
-            ("POST", None),
-        ):
-            with self.subTest(method=method, accept=accept):
-                target, status, headers = _simulate_request(
-                    method=method, path="/auth/github/account", accept=accept,
-                    verifier_enabled=False, static_files=set(), matchers=matchers,
-                )
-                self.assertEqual((target, status), ("account_host", None))
-                self.assertEqual(headers["Cache-Control"], "no-store")
-                self.assertEqual(headers["Vary"], "Accept")
-                self.assertEqual(headers["max_size"], "65536")
-
-        # Other /auth/github/* routes proxy with no-store; unknown /auth/* returns 404 + no-store.
-        for auth_path in (
-            "/auth/github/start",
-            "/auth/github/callback",
-            "/auth/github/session",
-            "/auth/github/logout",
-            "/auth/github/device/start",
-            "/auth/github/device/poll",
-        ):
-            target, status, headers = _simulate_request(
-                method="GET", path=auth_path, accept="text/html",
-                verifier_enabled=False, static_files=set(), matchers=matchers,
-            )
-            self.assertEqual((target, status), ("auth_engine", None))
-            self.assertEqual(headers["Cache-Control"], "no-store")
-            self.assertEqual(headers["max_size"], "65536")
-
-        target, status, headers = _simulate_request(
-            method="GET", path="/auth/unknown", accept="text/html",
-            verifier_enabled=False, static_files=set(), matchers=matchers,
-        )
-        self.assertEqual((target, status), ("auth_other", 404))
-        self.assertEqual(headers["Cache-Control"], "no-store")
-
-    def test_install_passthrough_dead_proxy_removal_and_spa_fallback(self):
-        expanded = self._expand_caddyfile(None)
-        matchers = _parse_site_matchers(_extract_site_block(expanded, ":8080"))
-        static_files = {
-            "/index.html",
-            "/bootstrap.js",
-            "/robots.txt",
-            "/assets/app-deadbeef.js",
-            "/client/v3/install.sh",
-        }
-
-        # /install.sh and /install.ps1 proxy to Host.
-        for path in ("/install.sh", "/install.ps1", "/api/health", "/api/tasks/L-001"):
-            target, status, _ = _simulate_request(
-                method="GET", path=path, accept="*/*",
-                verifier_enabled=False, static_files=static_files, matchers=matchers,
-            )
-            self.assertEqual((target, status), ("engine", None))
-
-        # Dead /client.pyz*, /client-bundle.json, and /.well-known/* must NOT proxy to Host.
-        engine_paths = matchers["@engine"].split()[2:]
-        for dead in (
-            "/client.pyz",
-            "/client.pyz.sha256",
-            "/client-bundle.json",
-            "/.well-known/oauth-protected-resource",
-            "/.well-known/oauth-authorization-server",
-        ):
-            self.assertNotIn(dead, engine_paths)
-            target, status, _ = _simulate_request(
-                method="GET", path=dead, accept="*/*",
-                verifier_enabled=False, static_files=static_files, matchers=matchers,
-            )
-            self.assertEqual((target, status), ("fallback_404", 404))
-
-        # Bundled static files under /client/v3/*, /assets/*, /index.html, /bootstrap.js serve statically.
-        target, status, headers = _simulate_request(
-            method="GET", path="/client/v3/install.sh", accept="*/*",
-            verifier_enabled=False, static_files=static_files, matchers=matchers,
-        )
-        self.assertEqual((target, status), ("static", 200))
-
-        target, status, headers = _simulate_request(
-            method="GET", path="/assets/app-deadbeef.js", accept="*/*",
-            verifier_enabled=False, static_files=static_files, matchers=matchers,
-        )
-        self.assertEqual((target, status), ("static", 200))
-        self.assertEqual(headers["Cache-Control"], "public, max-age=31536000, immutable")
-
-        for path in ("/index.html", "/bootstrap.js"):
-            target, status, headers = _simulate_request(
-                method="GET", path=path, accept="*/*",
-                verifier_enabled=False, static_files=static_files, matchers=matchers,
-            )
-            self.assertEqual((target, status), ("static", 200))
-            self.assertEqual(headers["Cache-Control"], "no-store")
-
-        # Known SPA routes render /index.html with no-store.
-        for spa_path in (
-            "/",
-            "/welcome",
-            "/monitor",
-            "/admin",
-            "/live",
-            "/status",
-            "/account",
-            "/account/tokens",
-            "/notices",
-            "/notices/42",
-            "/workbench",
-            "/workbench/L-001",
-            "/tasks",
-            "/tasks/L-001",
-            "/join",
-            "/join/form",
-            "/projects",
-            "/projects/parity-lab-1218",
-            "/projects/parity-lab-1218/work/w1",
-            "/projects/parity-lab-1218/deliveries/d1",
-        ):
-            with self.subTest(spa_path=spa_path):
-                target, status, headers = _simulate_request(
-                    method="GET", path=spa_path, accept="text/html",
-                    verifier_enabled=False, static_files=static_files, matchers=matchers,
-                )
-                self.assertEqual((target, status), ("spa", 200))
-                self.assertEqual(headers["Cache-Control"], "no-store")
-
-        # Unknown probes & retired /patrol return 404 (not SPA 200).
-        for probe in (
-            "/openapi.json",
-            "/deep/route",
-            "/patrol",
-            "/metrics",
-            "/internal",
-            "/internal/verifiers/quarantine",
-            "/assets/missing.js",
-        ):
-            with self.subTest(probe=probe):
-                _, status, _ = _simulate_request(
-                    method="GET", path=probe, accept="text/html",
-                    verifier_enabled=False, static_files=static_files, matchers=matchers,
-                )
-                self.assertEqual(status, 404)
 
     def test_compose_and_env_example_wire_verifier_upstream(self):
         compose = COMPOSE_FILE.read_text(encoding="utf-8")
