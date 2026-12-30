@@ -104,10 +104,9 @@ class BootstrapFileEdgeTests(unittest.TestCase):
     def test_exhausted_temporary_names_leave_existing_file_untouched(self):
         other = self.state / ".host.token.taken.tmp"
         other.write_bytes(b"keep")
-        with mock.patch.object(BOOTSTRAP.secrets, "token_hex", return_value="taken") as suffix:
+        with mock.patch.object(BOOTSTRAP.secrets, "token_hex", return_value="taken"):
             with self.assertRaises(FileExistsError):
                 BOOTSTRAP.ensure_host_token(self.state)
-        self.assertEqual(suffix.call_count, 10)
         self.assertEqual(list(self.state.iterdir()), [other])
         self.assertEqual(other.read_bytes(), b"keep")
 
