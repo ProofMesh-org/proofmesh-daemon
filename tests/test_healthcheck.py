@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import os
 from pathlib import Path
 import runpy
+import sys
 import tempfile
 import threading
 import unittest
@@ -20,6 +21,11 @@ def _clean_env(extra: dict[str, str]) -> dict[str, str]:
 
 
 class HealthcheckTests(unittest.TestCase):
+    def setUp(self):
+        path = patch.object(sys, "path", [str(PROBE.parent), *sys.path])
+        path.start()
+        self.addCleanup(path.stop)
+
     def test_authenticated_direct_request_only_accepts_200(self):
         requests = []
 
@@ -40,6 +46,7 @@ class HealthcheckTests(unittest.TestCase):
             try:
                 token = Path(state) / "host.token"
                 token.write_text("fixture\n")
+                token.chmod(0o600)
                 env = _clean_env({
                     "PROOFMESH_STATE_DIR": state,
                     "http_proxy": "http://127.0.0.1:1",
@@ -66,11 +73,38 @@ class HealthcheckTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as state, patch.dict(
             os.environ, _clean_env({"PROOFMESH_STATE_DIR": state}), clear=True
         ), patch("http.client.HTTPConnection") as connect:
-            for content in (None, b" \n", b"\xff"):
+            for content in (None, b" \n", b"\xff", b"line\nline", b" spaced", b"x"*8193):
                 if content is not None:
                     (Path(state) / "host.token").write_bytes(content)
+                    (Path(state) / "host.token").chmod(0o600)
                 self.assertEqual(runpy.run_path(str(PROBE))["main"](), 1)
             connect.return_value.request.assert_not_called()
+
+    def test_unsafe_files_fail_before_connect_without_repair(self):
+        with tempfile.TemporaryDirectory() as root, patch("http.client.HTTPConnection") as connect:
+            state = Path(root) / "state"
+            state.mkdir(mode=0o700)
+            token = state / "host.token"
+            target = Path(root) / "other"
+            target.write_bytes(b"private")
+            target.chmod(0o600)
+            with patch.dict(os.environ, {"PROOFMESH_STATE_DIR": str(state)}, clear=True):
+                for kind in ("symlink", "hardlink", "fifo", "permissions"):
+                    with self.subTest(kind=kind):
+                        if kind == "symlink":
+                            token.symlink_to(target)
+                        elif kind == "hardlink":
+                            os.link(target, token)
+                        elif kind == "fifo":
+                            os.mkfifo(token)
+                        else:
+                            token.write_bytes(b"private")
+                            token.chmod(0o644)
+                        self.assertEqual(runpy.run_path(str(PROBE))["main"](), 1)
+                        connect.assert_not_called()
+                        if kind == "permissions":
+                            self.assertEqual(token.stat().st_mode & 0o777, 0o644)
+                        token.unlink()
 
     def test_dynamic_rust_bind_resolution(self):
         cases = (
@@ -87,6 +121,7 @@ class HealthcheckTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as state:
             (Path(state) / "host.token").write_text("fixture\n", encoding="utf-8")
+            (Path(state) / "host.token").chmod(0o600)
             for bind_value, expected in cases:
                 with self.subTest(bind=bind_value):
                     extra = {"PROOFMESH_STATE_DIR": state}
@@ -118,6 +153,7 @@ class HealthcheckTests(unittest.TestCase):
             thread.start()
             try:
                 (Path(state) / "host.token").write_text("dynamic-token\n", encoding="utf-8")
+                (Path(state) / "host.token").chmod(0o600)
                 port = server.server_address[1]
                 for bind_value in (f"0.0.0.0:{port}", f"127.0.0.1:{port}"):
                     requests.clear()
@@ -137,6 +173,7 @@ class HealthcheckTests(unittest.TestCase):
 
     def test_malformed_rust_bind_returns_exit_1_without_connecting(self):
         bad_values = (
+            "192.0.2.10:8788", "[2001:db8::1]:8788", "[::1%eth0]:8788",
             "not-a-bind",
             "127.0.0.1",
             ":8788",
@@ -161,6 +198,7 @@ class HealthcheckTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as state:
             (Path(state) / "host.token").write_text("fixture\n", encoding="utf-8")
+            (Path(state) / "host.token").chmod(0o600)
             for bad in bad_values:
                 with self.subTest(bind=bad), patch.dict(
                     os.environ,

@@ -2,18 +2,18 @@ name: proofmesh
 
 # 服务端栈：db + host + web。镜像构建步骤见 README。
 #
-#   cp .env.example .env  # 首次配置后填写镜像和数据库口令
+#   (umask 077 && cp .env.example .env)  # 首次配置后填写镜像和数据库口令
 #   docker compose up -d
 #
 # 外接数据库时另设 PROOFMESH_DATABASE_URL，保留本地 POSTGRES_PASSWORD 以通过配置校验。
-# 用 `docker compose up -d --no-deps host web` 跳过 db，详见 README。
+# 用 `docker compose up -d --wait --no-deps host web` 跳过 db，详见 README。
 #
-# 默认三服务不含独立草稿服务。志愿者按 README 确认站点支持后，使用 Client v3 安装器菜单 4。
+# 独立验证节点由参与者使用 Client 安装器部署，见 [独立验证节点](README.md#独立验证节点)。
 # state 卷仅挂给 Host，拥有 Docker 管理权限的用户仍可访问。
 
 services:
   db:
-    image: postgres:${POSTGRES_VERSION:-16}
+    image: postgres:${POSTGRES_VERSION:-16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084}
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-proofmesh}
@@ -22,15 +22,19 @@ services:
     volumes:
       - db:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      test: ["CMD-SHELL", 'pg_isready -h 127.0.0.1 -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
       interval: 5s
       timeout: 5s
       retries: 10
       start_period: 10s
 
   host:
+    stop_grace_period: 30s
     image: ${PROOFMESH_HOST_IMAGE:?set PROOFMESH_HOST_IMAGE to a daemon-host image tag}
     restart: unless-stopped
+    user: "1000:1000"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     depends_on:
       db:
         condition: service_healthy
@@ -64,6 +68,9 @@ services:
   web:
     image: ${PROOFMESH_WEB_IMAGE:?set PROOFMESH_WEB_IMAGE to the matching console image}
     restart: unless-stopped
+    user: "1000:1000"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     depends_on:
       - host
     environment:
@@ -72,7 +79,7 @@ services:
     ports:
       - "${PROOFMESH_BIND:-127.0.0.1}:${PROOFMESH_PORT:-8080}:8080"
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:8080/healthz"]
+      test: ["CMD", "wget", "-Y", "off", "-q", "-O", "-", "http://127.0.0.1:8080/healthz"]
       interval: 10s
       timeout: 3s
       retries: 5

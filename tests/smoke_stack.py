@@ -142,7 +142,7 @@ def check_web(port, token):
         ("POST", {"Accept": "application/json"}),
     ):
         _, acct_api_headers, _ = request(
-            method, "/auth/github/account", expected=None, extra_headers=extra_headers,
+            method, "/auth/github/account", expected=404, extra_headers=extra_headers,
         )
         check_security_headers(acct_api_headers, f"{method} /auth/github/account (API)")
         require(acct_api_headers.get_content_type() != "text/html",
@@ -154,10 +154,10 @@ def check_web(port, token):
 
     # Root installer redirects must pass through to Host (never serve SPA HTML).
     for installer in ("/install.sh", "/install.ps1"):
-        status, inst_headers, _ = request("GET", installer, expected=None)
+        _, inst_headers, _ = request("GET", installer, expected=307)
         check_security_headers(inst_headers, f"GET {installer}")
-        require(not (status == 200 and inst_headers.get_content_type() == "text/html"),
-                f"GET {installer} unexpectedly served SPA HTML")
+        require(inst_headers.get("Location") == "/client/v3" + installer,
+                f"GET {installer} did not redirect to the Client installer")
 
     denied = get_json("/api/health", 401)
     require(denied.get("error") == "bearer token required", "unexpected auth error")
@@ -170,13 +170,53 @@ def check_web(port, token):
     return runtime
 
 
+def check_containers(compose, env, project, token):
+    """Inspect the running containers, including image defaults and actual mounts."""
+    for service in ("host", "web", "db"):
+        cid = compose("container ID", "ps", "-q", service).stdout.strip()
+        require(re.fullmatch(rb"[0-9a-f]{12,64}", cid), f"expected one {service} container")
+        try:
+            raw = subprocess.check_output(["docker", "inspect", "--type", "container", cid.decode()],
+                                          env=env, stderr=subprocess.PIPE, timeout=15)
+            require(token not in raw, f"{service} inspect disclosed the Host token")
+            info, = json.loads(raw)
+            config = info["Config"]
+            mounts = info["Mounts"]
+            require(info["State"]["Health"]["Status"] == "healthy", f"{service} unhealthy")
+            require(not any(re.match(r"(PROOFMESH_RUST_HOST_TOKEN|PROOFMESH_TOKEN|"
+                                     r"PM_VERIFY_WORKER_TOKEN(_FILE)?|PM_DRAFT_PAT)=", item)
+                            for item in config["Env"]), f"{service} unexpected credential variable")
+            state = [m for m in mounts if m.get("Name") == project + "_state"
+                     or m["Destination"] == "/state"]
+            if service == "host":
+                require(len(state) == 1 and state[0]["Type"] == "volume" and state[0]["RW"]
+                        and state[0]["Name"] == project + "_state" and state[0]["Destination"] == "/state",
+                        "invalid Host state mount")
+            else:
+                require(not state, f"{service} has access to Host state")
+        except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
+            raise SmokeError(f"could not inspect {service}") from None
+
+
+def check_logs(compose, token, first):
+    # Probe traffic carries the bearer, so inspect all three logs afterwards.
+    for service in ("host", "web", "db"):
+        logs = compose(f"{service} logs", "logs", "--no-color", "--no-log-prefix", service)
+        output = logs.stdout + logs.stderr
+        expected = int(first and service == "host")
+        require(output.count(token) == expected and output.splitlines().count(token) == expected,
+                f"unexpected {service} token disclosure count")
+        require(output.count("已生成 Host 管理令牌".encode()) == expected,
+                f"unexpected {service} first-run notice count")
+
+
 def main():
     project = "pm-smoke-" + secrets.token_hex(12)
     # Do not inherit external DB URLs, Compose overrides or the operator's .env.
     env = {key: os.environ[key] for key in (
         "PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG",
         "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY", "SSH_AUTH_SOCK", "XDG_RUNTIME_DIR",
-        "PROOFMESH_HOST_IMAGE", "PROOFMESH_WEB_IMAGE", "POSTGRES_VERSION",
+        "PROOFMESH_HOST_IMAGE", "PROOFMESH_WEB_IMAGE",
     ) if key in os.environ}
     for key in ("PROOFMESH_HOST_IMAGE", "PROOFMESH_WEB_IMAGE"):
         require(env.get(key), f"set {key} to a local image tag")
@@ -262,14 +302,10 @@ def main():
         token = host("cat", "/state/host.token").strip()
         require(re.fullmatch(rb"[A-Za-z0-9_-]+", token), "missing or malformed Host token")
         require(previous is None or previous == token, "Host token changed on recreation")
-        logs = compose("Host logs", "logs", "--no-color", "host")
-        output = logs.stdout + logs.stderr
-        expected = 1 if previous is None else 0
-        require(output.count(token) == expected, f"expected {expected} Host token disclosures")
-        require(output.count("已生成 Host 管理令牌".encode()) == expected,
-                f"expected {expected} first-run notices")
+        check_containers(compose, env, project, token)
         host("pm-host", "--check-migrations", timeout=30)
         runtime = check_web(int(port), token.decode("ascii"))
+        check_logs(compose, token, previous is None)
         require(runtime.get("commit") == pins["engine_commit"], "running Host commit does not match pins")
         if "version" in pins:
             require(runtime.get("version") == pins["version"], "unexpected baseline Host version")
