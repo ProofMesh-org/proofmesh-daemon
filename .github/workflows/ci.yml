@@ -42,8 +42,34 @@ jobs:
           caddy version
           python3 -m unittest discover -s tests -v
 
+  bootstrap:
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Host bootstrap contract and permission tests
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tests -p 'test_bootstrap*.py' -v
+          state="$(mktemp -d)"
+          first_err="$(mktemp)"
+          second_err="$(mktemp)"
+          trap 'rm -rf "$state" "$first_err" "$second_err"' EXIT
+          ( umask 022; python3 host/bootstrap.py --state-dir "$state" 2>"$first_err" )
+          test "$(stat -c '%a' "$state")" = 700
+          test "$(stat -c '%a' "$state/host.token")" = 600
+          token="$(cat "$state/host.token")"
+          test -n "$token"
+          test "$(grep -F -c -x -- "$token" "$first_err")" = 1
+          ( umask 022; python3 host/bootstrap.py --state-dir "$state" 2>"$second_err" )
+          test ! -s "$second_err"
+          test "$(cat "$state/host.token")" = "$token"
+          test "$(find "$state" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)" = host.token
+
   image:
-    needs: compose
+    needs: [compose, bootstrap]
     name: stack (${{ matrix.arch }})
     strategy:
       fail-fast: false
@@ -204,16 +230,23 @@ jobs:
             --build-arg DAEMON_VERSION="$GITHUB_SHA" \
             --build-arg ENGINE_COMMIT="$(git -C engine-old rev-parse HEAD)" \
             --tag proofmesh-daemon:host-upgrade-from engine-old
-          docker buildx build --load --file daemon/web/Dockerfile \
+          # Pin a historical Caddy 2.10 multi-arch digest whose binary carries
+          # cap_net_bind_service=ep (Caddy 2.11+ dropped the effective bit to =p),
+          # so the rollback test genuinely exercises pre-#25 exec compatibility.
+          docker buildx build --load --file daemon/tests/fixtures/web.Dockerfile.pre25 \
+            --build-arg CADDY_IMAGE=caddy:2.10-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d \
             --build-arg DAEMON_VERSION="$GITHUB_SHA" \
-            --build-arg WEB_VERSION=ci-baseline --build-arg WEB_COMMIT="$(git -C web-old rev-parse HEAD)" \
+            --build-arg WEB_VERSION=ci-pre25 --build-arg WEB_COMMIT="$(git -C web-old rev-parse HEAD)" \
             --tag proofmesh-daemon:web-upgrade-from web-old
+          test "$(docker run --rm --entrypoint sh proofmesh-daemon:web-upgrade-from -c 'getcap /usr/bin/caddy')" \
+            = "/usr/bin/caddy cap_net_bind_service=ep"
       - name: 保留 v4.2.1 PG16 数据卷与原令牌，升级至当前发布清单
         env:
           PROOFMESH_HOST_IMAGE: proofmesh-daemon:host-ci
           PROOFMESH_WEB_IMAGE: proofmesh-daemon:ci
           PROOFMESH_UPGRADE_FROM_HOST_IMAGE: proofmesh-daemon:host-upgrade-from
           PROOFMESH_UPGRADE_FROM_WEB_IMAGE: proofmesh-daemon:web-upgrade-from
+          PROOFMESH_ROLLBACK_WEB_IMAGE: proofmesh-daemon:web-upgrade-from
         run: |
           export PROOFMESH_EXPECTED_SCHEMA
           PROOFMESH_EXPECTED_SCHEMA="$(jq -er '[.migrations[].version] | max' engine-src/proofmesh/schema/sql/manifest.json)"

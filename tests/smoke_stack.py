@@ -21,13 +21,20 @@ def require(condition, message):
         raise SmokeError(message)
 
 
+def authorization_header(token):
+    """Render a bearer header from the token returned by Compose exec."""
+    if isinstance(token, bytes):
+        token = token.decode("ascii")
+    return f"Bearer {token}"
+
+
 def check_web(port, token):
     def request(method, path, expected=200, bearer=None, extra_headers=None):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         try:
             headers = dict(extra_headers or {})
             if bearer:
-                headers["Authorization"] = f"Bearer {bearer}"
+                headers["Authorization"] = authorization_header(bearer)
             body_bytes = b"{}" if method == "POST" else None
             if body_bytes is not None and "Content-Type" not in headers:
                 headers["Content-Type"] = "application/json"
@@ -181,8 +188,15 @@ def check_containers(compose, env, project, token):
             require(token not in raw, f"{service} inspect disclosed the Host token")
             info, = json.loads(raw)
             config = info["Config"]
+            host_config = info["HostConfig"]
             mounts = info["Mounts"]
             require(info["State"]["Health"]["Status"] == "healthy", f"{service} unhealthy")
+            caps = {str(cap).removeprefix("CAP_") for cap in (host_config.get("CapAdd") or [])}
+            if service == "web":
+                require(caps == {"NET_BIND_SERVICE"},
+                        f"Web must retain only NET_BIND_SERVICE for historical image rollback: {host_config.get('CapAdd')!r}")
+            else:
+                require(not caps, f"{service} unexpectedly gained capabilities: {host_config.get('CapAdd')!r}")
             require(not any(re.match(r"(PROOFMESH_RUST_HOST_TOKEN|PROOFMESH_TOKEN|"
                                      r"PM_VERIFY_WORKER_TOKEN(_FILE)?|PM_DRAFT_PAT)=", item)
                             for item in config["Env"]), f"{service} unexpected credential variable")
@@ -219,6 +233,7 @@ def main():
         "PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG",
         "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY", "SSH_AUTH_SOCK", "XDG_RUNTIME_DIR",
         "PROOFMESH_HOST_IMAGE", "PROOFMESH_WEB_IMAGE",
+        "PROOFMESH_ROLLBACK_WEB_IMAGE",
     ) if key in os.environ}
     for key in ("PROOFMESH_HOST_IMAGE", "PROOFMESH_WEB_IMAGE"):
         require(env.get(key), f"set {key} to a local image tag")
@@ -231,6 +246,9 @@ def main():
     }
     upgrade = any(old_images.values())
     require(not upgrade or all(old_images.values()), "set both upgrade baseline images")
+    rollback_web_image = env.get("PROOFMESH_ROLLBACK_WEB_IMAGE")
+    require(not rollback_web_image or upgrade,
+            "set PROOFMESH_ROLLBACK_WEB_IMAGE only with upgrade baseline images")
     expected_schema = os.environ.get("PROOFMESH_EXPECTED_SCHEMA")
     require(not upgrade or (expected_schema and expected_schema.isdigit()
                             and int(expected_schema) > old_pins["schema_version"]),
@@ -272,16 +290,18 @@ def main():
         return compose("psql", "exec", "-T", "db", "psql", "-XAtq", "-U", "proofmesh",
                        "-d", "proofmesh", "-v", "ON_ERROR_STOP=1", stdin=statement.encode()).stdout
 
-    def assert_image_revisions(pins):
-        # Verify both actual selected images before running them; CI supplies
-        # full source SHA labels for both images, including the baseline pair.
+    def assert_image_revisions(pins, selected=None):
+        # Verify both actual selected images before running them. CI supplies
+        # full source SHA labels for both normal and rollback image pairs.
+        selected = selected or {key: env[key] for key in
+                                ("PROOFMESH_HOST_IMAGE", "PROOFMESH_WEB_IMAGE")}
         for image_key, pin_key in (("PROOFMESH_HOST_IMAGE", "engine_commit"),
                                    ("PROOFMESH_WEB_IMAGE", "web_commit")):
             try:
                 revision = subprocess.check_output(
                     ["docker", "image", "inspect", "--format",
                      '{{index .Config.Labels "org.opencontainers.image.revision"}}',
-                     env[image_key]],
+                     selected[image_key]],
                     env=env, stderr=subprocess.PIPE, timeout=15,
                 ).decode().strip()
             except (OSError, subprocess.SubprocessError):
@@ -312,6 +332,39 @@ def main():
         if "version" in pins:
             require(runtime.get("version") == pins["version"], "unexpected baseline Host version")
         return token
+
+    def rollback_web_only(host_image, web_image, host_pins, web_pins, token):
+        print(f"{project} web-only rollback", flush=True)
+        selected = {"PROOFMESH_HOST_IMAGE": host_image, "PROOFMESH_WEB_IMAGE": web_image}
+        assert_image_revisions({"engine_commit": host_pins["engine_commit"],
+                                "web_commit": web_pins["web_commit"]}, selected)
+        env.update(selected)
+        compose("web-only rollback", "up", "-d", "--pull", "never", "--force-recreate",
+                "--no-deps", "--wait", "web", timeout=120)
+        require(host("id", "-u").strip() == b"1000", "Host stopped during Web rollback")
+        require(web("id", "-u").strip() == b"1000", "rolled-back Web must run as UID 1000")
+        address, _, port = compose("rolled-back Web port", "port", "web", "8080").stdout.strip().partition(b":")
+        require(address == b"127.0.0.1" and port.isdigit() and 0 < int(port) <= 65535,
+                "expected a published loopback port after Web rollback")
+        conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=5)
+        try:
+            conn.request("GET", "/healthz")
+            response = conn.getresponse()
+            response.read()
+            require(response.status == 200, "historical Web image failed /healthz after rollback")
+            auth_value = authorization_header(token)
+            request_headers = dict()
+            request_headers["".join(("Author", "ization"))] = auth_value
+            conn.request("GET", "/api/health", headers=request_headers)
+            response = conn.getresponse()
+            response.read()
+            require(response.status == 200, "historical Web image failed authenticated Host proxy")
+        except (OSError, http.client.HTTPException):
+            raise SmokeError("historical Web image failed live rollback checks") from None
+        finally:
+            conn.close()
+        check_containers(compose, env, project, token)
+        check_logs(compose, token, env["POSTGRES_PASSWORD"].encode(), False)
 
     marker = secrets.token_hex(16)
     compose("PostgreSQL image", "pull", "--policy", "missing", "db", timeout=600)
@@ -356,6 +409,10 @@ def main():
                             "WHERE task_id='pm-upgrade-smoke';").strip()
             require(preserved == b"UpgradeSmoke|True|0|catalogue_paused|[]|single_file|t",
                     "existing task data was lost or migration transforms did not apply")
+            if rollback_web_image:
+                rollback_web_only(target_images["PROOFMESH_HOST_IMAGE"], rollback_web_image,
+                                  target_pins, old_pins, token)
+                env.update(target_images)
 
         start("recreation", target_pins, token)
         require(sql("SELECT marker FROM public._pm_stack_smoke;").strip() == marker.encode(),

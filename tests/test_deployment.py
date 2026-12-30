@@ -53,7 +53,11 @@ class DeploymentTests(unittest.TestCase):
         for name, svc in services.items():
             with self.subTest(service=name):
                 self.assertEqual(svc["restart"], "unless-stopped")
-                self.assertFalse(svc.get("privileged") or svc.get("cap_add") or svc.get("secrets"))
+                self.assertFalse(svc.get("privileged") or svc.get("secrets"))
+                if name == "web":
+                    self.assertEqual(svc.get("cap_add"), ["NET_BIND_SERVICE"])
+                else:
+                    self.assertFalse(svc.get("cap_add"))
                 self.assertFalse(svc.get("volumes_from") or svc.get("network_mode") or svc.get("pid"))
                 self.assertEqual([(v["type"], v["source"], v["target"])
                                   for v in svc.get("volumes", [])], mounts[name])

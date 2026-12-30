@@ -183,6 +183,7 @@ docker compose up -d --wait --no-deps host web &&
 ### 回滚
 
 - 只回退控制台时，确认旧 Web 与当前 Host 兼容，恢复其已核对的摘要，执行 `docker compose up -d --wait --no-deps web`。这不会回退 Host 或数据库。
+- 当前 Compose 的 Web 服务保留 `cap_drop: [ALL]`，并额外保留 `cap_add: [NET_BIND_SERVICE]`。这是旧版 Web 镜像的兼容配置。PR #25 之前构建的 Caddy 仍可能带有 `cap_net_bind_service=ep`，而旧镜像没有执行 `setcap -r`，所以不能删除该 `cap_add` 或用一个删除它的 Web-only override。CI 会从 `tests/fixtures/web.Dockerfile.pre25` 构建真实的 pre-#25 镜像，核实该文件能力，并在当前 Compose 下执行同一条 `docker compose up -d --wait --no-deps web` 回退路径。
 - 整栈回滚时，保持停写，停止 Web 和 Host。若迁移已开始或状态不明，先保存故障现场，恢复升级前配套的数据库与 `state` 备份（保留 UID 1000 和权限），避免直接让旧 Host 连接新 schema。恢复备份会丢失备份后的写入，需先核对并安排补录。恢复旧 Daemon、环境文件和配套镜像，再按上方对应数据库的命令启动。核对迁移、原令牌、业务数据和控制台后再放行流量。迁移漂移（退出码 2）需核实原因，勿手改迁移记录或删除令牌。
 
 ## 成员客户端制品
