@@ -9,7 +9,7 @@ Everything else is deliberately absent:
 * no member roster — the Host manages member credentials in the database;
   bootstrap only creates the Host administrative credential.
 * no minted verifier token — a verifier is a separate deployment on a separate
-  machine; the v3 installer authorizes a draft device and its token never
+  machine; the Client installer authorizes a draft device and its token never
   lives in this directory.
 
 The token is printed to stderr exactly once, at the moment it is generated, and
@@ -43,7 +43,18 @@ HOST_TOKEN = "host.token"
 TOKEN_BYTES = 32
 
 
+def validate_state_path(state: Path) -> None:
+    # Do not chmod a relative path, the filesystem root or a symlink target.
+    if not state.is_absolute() or not state.name or ".." in state.parts:
+        raise ValueError("expected an absolute private state directory")
+    if state.resolve() != state or (state.exists() and not state.is_dir()):
+        raise OSError("unsafe state directory")
+    if state.exists() and state.stat().st_uid != os.geteuid():
+        raise PermissionError("state must be owned by this user")
+
+
 def _open_state(state: Path) -> int:
+    validate_state_path(state)
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     flags = os.O_DIRECTORY | os.O_NOFOLLOW
     try:
@@ -61,7 +72,7 @@ def _open_state(state: Path) -> int:
             os.close(pinned)
 
 
-def _validate_existing(directory_fd: int) -> bool:
+def _read_token(directory_fd: int, *, repair_mode: bool) -> str | None:
     """Only a missing directory entry permits minting a credential."""
     try:
         descriptor = os.open(
@@ -69,27 +80,50 @@ def _validate_existing(directory_fd: int) -> bool:
             dir_fd=directory_fd,
         )
     except FileNotFoundError:
-        return False
+        return None
     try:
         info = os.fstat(descriptor)
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                 or info.st_uid != os.geteuid()):
             raise ValueError("host.token must be a single-link regular file owned by this user")
+        if info.st_size > 8192:
+            raise ValueError("host.token exceeds 8192 bytes")
         with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            data = stream.read(8193)
+            if len(data) != info.st_size:
+                raise ValueError("incomplete or changing host.token")
             try:
-                text = stream.read().decode("utf-8").removesuffix("\n")
+                text = data.decode("utf-8").removesuffix("\n")
             except UnicodeDecodeError:
                 raise ValueError("host.token must be UTF-8") from None
-        if not text.strip() or not text.isprintable():
-            raise ValueError("host.token must contain one nonblank printable line")
+        if not text.strip() or not text.isascii() or not text.isprintable():
+            raise ValueError("host.token must contain one nonblank printable ASCII line")
         if text != text.strip():
             raise ValueError("host.token must not start or end with whitespace")
         if stat.S_IMODE(info.st_mode) != 0o600:
+            if not repair_mode:
+                raise ValueError("host.token must have mode 0600")
             os.fchmod(descriptor, 0o600)
             os.fsync(descriptor)
-        return True
+        return text
     finally:
         os.close(descriptor)
+
+
+def read_host_token(state: Path) -> str:
+    """Read without creating, repairing or following a replaced credential."""
+    validate_state_path(state)
+    directory_fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(directory_fd)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise PermissionError("unsafe state permissions")
+        token = _read_token(directory_fd, repair_mode=False)
+        if token is None:
+            raise FileNotFoundError("missing host.token")
+        return token
+    finally:
+        os.close(directory_fd)
 
 
 def _write_private(directory_fd: int, token: str) -> None:
@@ -135,7 +169,7 @@ def ensure_host_token(state: Path) -> tuple[Path, str | None]:
         os.fchmod(directory_fd, 0o700)
         fcntl.flock(directory_fd, fcntl.LOCK_EX)
         path = state / HOST_TOKEN
-        if _validate_existing(directory_fd):
+        if _read_token(directory_fd, repair_mode=True) is not None:
             return path, None
         token = secrets.token_urlsafe(TOKEN_BYTES)
         _write_private(directory_fd, token)

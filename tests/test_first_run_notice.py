@@ -20,7 +20,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import shutil
+import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -81,18 +83,17 @@ class BootstrapNoticeTests(unittest.TestCase):
         token = (state / "host.token").read_text(encoding="utf-8").strip()
 
         # The token appears exactly once, on a line of its own.
-        self.assertEqual(result.stdout, "")
+        self.assertFalse(result.stdout)
         self.assertEqual(result.stderr.count(token), 1)
-        self.assertEqual([line for line in result.stderr.splitlines() if line == token],
-                         [token])
+        self.assertEqual(result.stderr.splitlines().count(token), 1)
         # ... together with the save-now hint, the console address and the next step.
-        self.assertIn("请立即保存，之后不会再次显示", result.stderr)
-        self.assertIn("控制台地址：http://127.0.0.1:8181/admin", result.stderr)
-        self.assertIn("admin-control", result.stderr)
-        self.assertIn("管理已有成员令牌", result.stderr)
-        self.assertNotIn("发放成员令牌", result.stderr)
-        # Client v3 installer option 4 handles draft verifier credentials separately.
-        self.assertNotIn("verifier 令牌", result.stderr)
+        self.assertTrue("请立即保存，之后不会再次显示" in result.stderr)
+        self.assertTrue("控制台地址：http://127.0.0.1:8181/admin" in result.stderr)
+        self.assertTrue("admin-control" in result.stderr)
+        self.assertTrue("管理已有成员令牌" in result.stderr)
+        self.assertFalse("发放成员令牌" in result.stderr)
+        # The Client installer handles verifier credentials separately.
+        self.assertFalse("verifier 令牌" in result.stderr)
 
         # One artefact only, with the modes the credential model promises.
         self.assertEqual(sorted(path.name for path in state.iterdir()), ["host.token"])
@@ -102,16 +103,13 @@ class BootstrapNoticeTests(unittest.TestCase):
     def test_second_run_is_silent_and_keeps_the_token(self):
         state = self.state_dir("rerun")
         run_bootstrap(state, {"PROOFMESH_PORT": "8181"})
-        token = (state / "host.token").read_text(encoding="utf-8").strip()
         digest = hashlib.sha256((state / "host.token").read_bytes()).hexdigest()
 
         again = run_bootstrap(state, {"PROOFMESH_PORT": "8181"})
-        self.assertEqual(again.stdout, "")
-        self.assertEqual(again.stderr, "")
+        self.assertFalse(again.stdout)
+        self.assertFalse(again.stderr)
         self.assertEqual(
             hashlib.sha256((state / "host.token").read_bytes()).hexdigest(), digest)
-        self.assertNotIn(token, again.stderr)
-        self.assertNotIn("请立即保存", again.stderr)
         self.assertEqual(sorted(path.name for path in state.iterdir()), ["host.token"])
 
     def test_existing_token_mode_is_retightened_without_printing(self):
@@ -122,8 +120,7 @@ class BootstrapNoticeTests(unittest.TestCase):
 
         again = run_bootstrap(state)
         self.assertEqual(token_path.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(again.stderr, "")
-        self.assertNotIn(token_path.read_text(encoding="utf-8").strip(), again.stderr)
+        self.assertFalse(again.stderr)
 
     def test_console_address_from_environment(self):
         # Every derivation case from the Compose-hosted notice, without rendering
@@ -151,7 +148,7 @@ class BootstrapNoticeTests(unittest.TestCase):
             with self.subTest(overrides=overrides):
                 state = self.state_dir(f"env-{index}")
                 stderr = run_bootstrap(state, overrides).stderr
-                self.assertIn("控制台地址：" + expected, stderr)
+                self.assertTrue("控制台地址：" + expected in stderr)
                 token = (state / "host.token").read_text(encoding="utf-8").strip()
                 self.assertEqual(stderr.count(token), 1)
 
@@ -160,8 +157,8 @@ class BootstrapNoticeTests(unittest.TestCase):
             with self.subTest(port=port):
                 state = self.state_dir(f"port-{index}")
                 stderr = run_bootstrap(state, {"PROOFMESH_PORT": port}).stderr
-                self.assertIn("docker compose port web 8080", stderr)
-                self.assertNotIn("控制台地址：http", stderr)
+                self.assertTrue("docker compose port web 8080" in stderr)
+                self.assertFalse("控制台地址：http" in stderr)
 
     def test_base_url_override_wins_over_the_environment(self):
         state = self.state_dir("override")
@@ -171,9 +168,9 @@ class BootstrapNoticeTests(unittest.TestCase):
              "PROOFMESH_ORIGIN": "https://origin.example"},
             "--base-url", "https://explicit.example/panel/",
         )
-        self.assertIn("控制台地址：https://explicit.example/panel/admin", result.stderr)
-        self.assertNotIn("legacy.example", result.stderr)
-        self.assertNotIn("origin.example", result.stderr)
+        self.assertTrue("控制台地址：https://explicit.example/panel/admin" in result.stderr)
+        self.assertFalse("legacy.example" in result.stderr)
+        self.assertFalse("origin.example" in result.stderr)
 
 
 class EntrypointFixture(unittest.TestCase):
@@ -184,7 +181,8 @@ class EntrypointFixture(unittest.TestCase):
         self.env_file = self.root / "compose.env"
         self.env_file.write_text(
             "POSTGRES_PASSWORD=fixture\n"
-            "PROOFMESH_HOST_IMAGE=example.invalid/daemon-host:ci\n",
+            "PROOFMESH_HOST_IMAGE=example.invalid/daemon-host:ci\n"
+            "PROOFMESH_WEB_IMAGE=example.invalid/daemon-web:ci\n",
             encoding="utf-8",
         )
         self.env = {
@@ -192,13 +190,12 @@ class EntrypointFixture(unittest.TestCase):
             "PATH": str(self.root) + os.pathsep + os.environ.get("PATH", ""),
             "PYTHONUTF8": "1",
             "TEST_PYTHON": sys.executable,
-            "TEST_BOOTSTRAP": str(BOOTSTRAP),
+            "TEST_START": str(ROOT / "host/start.py"),
         }
         # Native migration is stubbed; credential bootstrap remains real.
         self.stub("python", """
 case "$1" in
-    -) exec "$TEST_PYTHON" - ;;
-    /opt/proofmesh/host/bootstrap.py) shift; exec "$TEST_PYTHON" "$TEST_BOOTSTRAP" "$@" ;;
+    /opt/proofmesh/host/start.py) shift; exec "$TEST_PYTHON" "$TEST_START" "$@" ;;
     *) exit 1 ;;
 esac
 """)
@@ -234,11 +231,123 @@ echo serve >> "$TEST_CALLS"
 
 
 class EntrypointTests(EntrypointFixture):
+    def test_missing_database_or_bad_state_stops_before_migration(self):
+        outside = self.root / "outside"
+        outside.mkdir(mode=0o755)
+        link = self.root / "alias"
+        link.symlink_to(outside)
+        for url in (None, "", "  "):
+            env = {} if url is None else {"PROOFMESH_DATABASE_URL": url}
+            with self.subTest(url=url), self.assertRaises(subprocess.CalledProcessError):
+                self.run_entrypoint(env, self.root / "state")
+        for state in ("", ".", "/", "relative", outside / "..", link, link / "child", self.env_file):
+            with self.subTest(state=state), self.assertRaises(subprocess.CalledProcessError):
+                self.run_entrypoint(self.host, state)
+        self.assertFalse(self.calls.exists())
+        self.assertFalse(list(outside.iterdir()))
+
+    def install_signal_fixture(self):
+        self.stub("pm-host", """
+set -eu
+if [[ ${1:-} == --migrate ]]; then
+    [[ -z ${PROOFMESH_RUST_HOST_TOKEN:-} ]]
+    [[ $BLOCK != serve ]] || exit 0
+else
+    [[ $BLOCK == serve && -n $PROOFMESH_RUST_HOST_TOKEN ]]
+fi
+exec "$TEST_PYTHON" - <<'PYTHON'
+import os, signal
+# The exit status acknowledges TERM. Avoid re-entering buffered stdout if
+# the signal arrives before the readiness write has fully returned.
+signal.signal(signal.SIGTERM, lambda *args: os._exit(42))
+signal.alarm(20)
+print(os.getpid(), flush=True)
+signal.pause()
+PYTHON
+""")
+
+    def test_sigterm_during_spawn_and_wait_is_acknowledged_and_reaped(self):
+        self.install_signal_fixture()
+        # Hold Popen open after the child installs its handler. Inject a real
+        # TERM before the constructor returns, or inside the first wait call.
+        self.stub("python", """
+cd "$(dirname "$TEST_START")"
+exec "$TEST_PYTHON" - <<'PYTHON'
+import os, signal, subprocess, sys
+import start
+
+class SynchronizedChild(subprocess.Popen):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, stdout=subprocess.PIPE, **kwargs)
+        global child
+        child = self
+        if int(self.stdout.readline()) != self.pid:
+            sys.exit("migration failed to signal readiness")
+        if os.environ["BLOCK"] == "spawn":
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    def wait(self, *args, **kwargs):
+        if os.environ["BLOCK"] == "wait" and not getattr(self, "sent", False):
+            self.sent = True
+            os.kill(os.getpid(), signal.SIGTERM)
+        return super().wait(*args, **kwargs)
+
+subprocess.Popen = SynchronizedChild
+try:
+    start.main()
+finally:
+    # Check that the launcher itself collected the acknowledgement exit code.
+    if child.returncode != 42:
+        child.kill()
+        child.wait()
+        sys.exit("migration did not acknowledge SIGTERM and get reaped")
+PYTHON
+""")
+        state = self.root / "private state"
+        for phase in ("spawn", "wait"):
+            env = {**self.host, "PROOFMESH_RUST_HOST_TOKEN": "ignored", "BLOCK": phase}
+            with self.subTest(phase=phase):
+                with self.assertRaises(subprocess.CalledProcessError) as error:
+                    self.run_entrypoint(env, state)
+                self.assertEqual(error.exception.returncode, 143)
+                self.assertFalse((state / "host.token").exists())
+
+    def test_sigterm_reaches_exec_server(self):
+        self.install_signal_fixture()
+        state = self.root / "private state"
+        env = {**self.env, **self.host, "PROOFMESH_STATE_DIR": str(state), "BLOCK": "serve"}
+        with subprocess.Popen(["bash", str(ENTRYPOINT)], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=env, start_new_session=True) as proc:
+            try:
+                self.assertTrue(select.select([proc.stdout], [], [], 15)[0])
+                self.assertEqual(int(proc.stdout.readline()), proc.pid)
+                proc.terminate()
+                proc.communicate(timeout=15)
+                self.assertEqual(proc.returncode, 42)
+                self.assertTrue((state / "host.token").exists())
+            finally:
+                if proc.poll() is None:
+                    os.killpg(proc.pid, signal.SIGKILL)
+
+    def test_restart_keeps_credential_out_of_traces(self):
+        state = self.root / "private state"
+        first = self.run_entrypoint(self.host, state)
+        token = (state / "host.token").read_text().strip()
+        self.assertEqual((first.stderr + first.stdout).count(token), 1)
+        again = subprocess.run(
+            ["bash", "-x", str(ENTRYPOINT)], check=True, capture_output=True, text=True,
+            env={**self.env, **self.host, "PROOFMESH_STATE_DIR": str(state)}, timeout=10,
+        )
+        self.assertFalse(token in again.stdout + again.stderr)
+        self.assertFalse(self.host["PROOFMESH_DATABASE_URL"] in again.stdout + again.stderr)
+        self.assertTrue(token == (state / "host.token").read_text().strip(), "token changed")
+        self.assertEqual(self.calls.read_text().splitlines(), ["migrate", "serve"] * 2)
+
     def test_connection_failure_retries_before_bootstrap(self):
         host = {**self.host, "TEST_STATUS": "3", "PROOFMESH_DB_WAIT_SECONDS": "08.5"}
         result = self.run_entrypoint(host, self.root / "state")
         self.assertEqual(self.calls.read_text().splitlines(), ["migrate", "migrate", "serve"])
-        self.assertNotIn(host["PROOFMESH_DATABASE_URL"], result.stderr + result.stdout)
+        self.assertFalse(host["PROOFMESH_DATABASE_URL"] in result.stderr + result.stdout)
 
     def test_permanent_error_and_connection_timeout_stop_before_bootstrap(self):
         for status, wait in ((1, "10"), (2, "10"), (42, "10"), (3, "0"), (3, ".05")):
@@ -260,15 +369,27 @@ class EntrypointTests(EntrypointFixture):
                                     self.root / "state")
             self.assertFalse(self.calls.exists())
 
-    def test_partial_token_read_fails_on_first_start_and_rebuild(self):
-        self.stub("cat", "echo partial; exit 1")
+    def test_unsafe_token_reread_fails_on_first_start_and_rebuild(self):
+        # Change permissions after bootstrap, before the final validated read.
+        self.stub("python", """
+cd "$(dirname "$TEST_START")"
+exec "$TEST_PYTHON" - <<'PYTHON'
+import start
+def corrupt(state):
+    (state / "host.token").chmod(0o644)
+    return start.read_original(state)
+start.read_original = start.read_host_token
+start.read_host_token = corrupt
+start.main()
+PYTHON
+""")
         state = self.root / "entrypoint-state"
         for attempt in (1, 2):
             with self.assertRaises(subprocess.CalledProcessError) as result:
                 self.run_entrypoint(self.host, state)
             token = (state / "host.token").read_text().strip()
             self.assertEqual(result.exception.stderr.count(token), 2 - attempt)
-            self.assertNotIn("starting pm-host", result.exception.stderr)
+            self.assertFalse("starting pm-host" in result.exception.stderr)
             self.assertEqual(self.calls.read_text().splitlines(), ["migrate"] * attempt)
 
 
@@ -324,10 +445,10 @@ class ComposeRenderedNoticeTests(EntrypointFixture):
                 state = self.root / f"compose-{index}"
                 stderr = self.run_entrypoint(host, state).stderr
                 if expected.startswith("docker compose"):
-                    self.assertIn(expected, stderr)
-                    self.assertNotIn("控制台地址：http", stderr)
+                    self.assertTrue(expected in stderr)
+                    self.assertFalse("控制台地址：http" in stderr)
                 else:
-                    self.assertIn("控制台地址：" + expected, stderr)
+                    self.assertTrue("控制台地址：" + expected in stderr)
 
     def test_compose_defaults_and_overrides_for_native_host(self):
         defaults = self.host_environment({})
@@ -350,6 +471,20 @@ class ComposeRenderedNoticeTests(EntrypointFixture):
         capabilities = ",".join([*defaults, "admin-control"])
         self.assertEqual(self.host_environment({key: capabilities})[key], capabilities)
 
+    def test_capability_allowlist_upgrade(self):
+        legacy = "PROOFMESH_RUST_ROUTES"
+        key = "PROOFMESH_CAPABILITIES"
+        for overrides, expected in (
+            ({legacy: "health"}, "core"),
+            ({legacy: "health", key: ""}, "core"),
+            ({legacy: "health,admin-control"}, "core"),
+            ({legacy: "health,admin-control", key: "health"}, "health"),
+        ):
+            with self.subTest(overrides=overrides):
+                host = self.host_environment(overrides)
+                self.assertNotIn(legacy, host)
+                self.assertEqual(host[key], expected)
+
     def test_external_database_url_reaches_host_only(self):
         url = "postgresql://example.invalid/proofmesh"
         services = self.render({"PROOFMESH_DATABASE_URL": url})["services"]
@@ -364,15 +499,15 @@ class ComposeRenderedNoticeTests(EntrypointFixture):
         first = self.run_entrypoint(host, state)
         token = (state / "host.token").read_text(encoding="utf-8").strip()
         self.assertEqual(first.stderr.count(token), 1)
-        self.assertIn("控制台地址：http://127.0.0.1:8080/admin", first.stderr)
-        self.assertIn("请立即保存", first.stderr)
+        self.assertTrue("控制台地址：http://127.0.0.1:8080/admin" in first.stderr)
+        self.assertTrue("请立即保存" in first.stderr)
         self.assertEqual(sorted(path.name for path in state.iterdir()), ["host.token"])
         self.assertEqual((state / "host.token").stat().st_mode & 0o777, 0o600)
 
         second = self.run_entrypoint(host, state)
-        self.assertNotIn(token, second.stderr)
-        self.assertNotIn("请立即保存", second.stderr)
-        self.assertNotIn("控制台地址", second.stderr)
+        self.assertFalse(token in second.stderr + second.stdout)
+        self.assertFalse("请立即保存" in second.stderr)
+        self.assertFalse("控制台地址" in second.stderr)
 
 
 if __name__ == "__main__":

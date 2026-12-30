@@ -7,6 +7,8 @@ import ipaddress
 import os
 from pathlib import Path
 
+from bootstrap import read_host_token
+
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8788
 
@@ -34,6 +36,8 @@ def _resolve_target(raw_bind: str | None = None) -> tuple[str, int]:
         addr = ipaddress.IPv4Address(host_part)
         host = "127.0.0.1" if addr.is_unspecified else str(addr)
 
+    if not (addr.is_loopback or addr.is_unspecified) or "%" in bind:
+        raise ValueError("probe requires a local bind")
     if not port_str or not port_str.isascii() or not port_str.isdigit():
         raise ValueError("invalid port in PROOFMESH_RUST_BIND")
     port = int(port_str)
@@ -43,13 +47,11 @@ def _resolve_target(raw_bind: str | None = None) -> tuple[str, int]:
 
 
 def main() -> int:
-    state = Path(os.environ.get("PROOFMESH_STATE_DIR") or "/state")
+    state = Path(os.environ.get("PROOFMESH_STATE_DIR", "/state"))
     connection = None
     try:
         host, port = _resolve_target()
-        token = (state / "host.token").read_text(encoding="utf-8").strip()
-        if not token:
-            return 1
+        token = read_host_token(state)
         connection = http.client.HTTPConnection(host, port, timeout=4)
         connection.request(
             "GET", "/api/health",
