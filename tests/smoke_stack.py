@@ -21,13 +21,20 @@ def require(condition, message):
         raise SmokeError(message)
 
 
+def authorization_header(token):
+    """Render a bearer header from the token returned by Compose exec."""
+    if isinstance(token, bytes):
+        token = token.decode("ascii")
+    return f"Bearer {token}"
+
+
 def check_web(port, token):
     def request(method, path, expected=200, bearer=None, extra_headers=None):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         try:
             headers = dict(extra_headers or {})
             if bearer:
-                headers["Authorization"] = f"Bearer {bearer}"
+                headers["Authorization"] = authorization_header(bearer)
             body_bytes = b"{}" if method == "POST" else None
             if body_bytes is not None and "Content-Type" not in headers:
                 headers["Content-Type"] = "application/json"
@@ -142,7 +149,7 @@ def check_web(port, token):
         ("POST", {"Accept": "application/json"}),
     ):
         _, acct_api_headers, _ = request(
-            method, "/auth/github/account", expected=None, extra_headers=extra_headers,
+            method, "/auth/github/account", expected=404, extra_headers=extra_headers,
         )
         check_security_headers(acct_api_headers, f"{method} /auth/github/account (API)")
         require(acct_api_headers.get_content_type() != "text/html",
@@ -154,10 +161,10 @@ def check_web(port, token):
 
     # Root installer redirects must pass through to Host (never serve SPA HTML).
     for installer in ("/install.sh", "/install.ps1"):
-        status, inst_headers, _ = request("GET", installer, expected=None)
+        _, inst_headers, _ = request("GET", installer, expected=307)
         check_security_headers(inst_headers, f"GET {installer}")
-        require(not (status == 200 and inst_headers.get_content_type() == "text/html"),
-                f"GET {installer} unexpectedly served SPA HTML")
+        require(inst_headers.get("Location") == "/client/v3" + installer,
+                f"GET {installer} did not redirect to the Client installer")
 
     denied = get_json("/api/health", 401)
     require(denied.get("error") == "bearer token required", "unexpected auth error")
@@ -167,6 +174,58 @@ def check_web(port, token):
     runtime = get_json("/api/runtime", bearer=token)
     require(runtime.get("client_artifacts_hosted") is False,
             "default stack must not advertise unserved client artifacts")
+    return runtime
+
+
+def check_containers(compose, env, project, token):
+    """Inspect the running containers, including image defaults and actual mounts."""
+    for service in ("host", "web", "db"):
+        cid = compose("container ID", "ps", "-q", service).stdout.strip()
+        require(re.fullmatch(rb"[0-9a-f]{12,64}", cid), f"expected one {service} container")
+        try:
+            raw = subprocess.check_output(["docker", "inspect", "--type", "container", cid.decode()],
+                                          env=env, stderr=subprocess.PIPE, timeout=15)
+            require(token not in raw, f"{service} inspect disclosed the Host token")
+            info, = json.loads(raw)
+            config = info["Config"]
+            host_config = info["HostConfig"]
+            mounts = info["Mounts"]
+            require(info["State"]["Health"]["Status"] == "healthy", f"{service} unhealthy")
+            caps = {str(cap).removeprefix("CAP_") for cap in (host_config.get("CapAdd") or [])}
+            if service == "web":
+                require(caps == {"NET_BIND_SERVICE"},
+                        f"Web must retain only NET_BIND_SERVICE for historical image rollback: {host_config.get('CapAdd')!r}")
+            else:
+                require(not caps, f"{service} unexpectedly gained capabilities: {host_config.get('CapAdd')!r}")
+            require(not any(re.match(r"(PROOFMESH_RUST_HOST_TOKEN|PROOFMESH_TOKEN|"
+                                     r"PM_VERIFY_WORKER_TOKEN(_FILE)?|PM_DRAFT_PAT)=", item)
+                            for item in config["Env"]), f"{service} unexpected credential variable")
+            require(not any(m.get("Name") == project + "_artifacts" or m["Destination"] == "/artifacts"
+                            for m in mounts), f"{service} mounted retired artifacts")
+            state = [m for m in mounts if m.get("Name") == project + "_state"
+                     or m["Destination"] == "/state"]
+            if service == "host":
+                require(len(state) == 1 and state[0]["Type"] == "volume" and state[0]["RW"]
+                        and state[0]["Name"] == project + "_state" and state[0]["Destination"] == "/state",
+                        "invalid Host state mount")
+            else:
+                require(not state, f"{service} has access to Host state")
+        except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
+            raise SmokeError(f"could not inspect {service}") from None
+
+
+def check_logs(compose, token, db_password, first):
+    # Probe traffic carries the bearer, so inspect all three logs afterwards.
+    for service in ("host", "web", "db"):
+        logs = compose(f"{service} logs", "logs", "--no-color", "--no-log-prefix", service)
+        output = logs.stdout + logs.stderr
+        # The random hex password is URL-safe and appears verbatim in the DSN.
+        require(db_password not in output, f"{service} logs disclosed database credentials")
+        expected = int(first and service == "host")
+        require(output.count(token) == expected and output.splitlines().count(token) == expected,
+                f"unexpected {service} token disclosure count")
+        require(output.count("已生成 Host 管理令牌".encode()) == expected,
+                f"unexpected {service} first-run notice count")
 
 
 def main():
@@ -175,10 +234,27 @@ def main():
     env = {key: os.environ[key] for key in (
         "PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG",
         "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY", "SSH_AUTH_SOCK", "XDG_RUNTIME_DIR",
-        "PROOFMESH_HOST_IMAGE", "PROOFMESH_WEB_IMAGE", "POSTGRES_VERSION",
+        "PROOFMESH_HOST_IMAGE", "PROOFMESH_WEB_IMAGE",
+        "PROOFMESH_ROLLBACK_WEB_IMAGE",
     ) if key in os.environ}
     for key in ("PROOFMESH_HOST_IMAGE", "PROOFMESH_WEB_IMAGE"):
         require(env.get(key), f"set {key} to a local image tag")
+    target_pins = json.loads((ROOT / "release-pins.json").read_text(encoding="utf-8"))
+    old_pins = json.loads((ROOT / "tests/fixtures/upgrade-v4.2.1.json").read_text(encoding="utf-8"))
+    target_images = {key: env[key] for key in ("PROOFMESH_HOST_IMAGE", "PROOFMESH_WEB_IMAGE")}
+    old_images = {
+        key: os.environ.get(key.replace("PROOFMESH_", "PROOFMESH_UPGRADE_FROM_"))
+        for key in target_images
+    }
+    upgrade = any(old_images.values())
+    require(not upgrade or all(old_images.values()), "set both upgrade baseline images")
+    rollback_web_image = env.get("PROOFMESH_ROLLBACK_WEB_IMAGE")
+    require(not rollback_web_image or upgrade,
+            "set PROOFMESH_ROLLBACK_WEB_IMAGE only with upgrade baseline images")
+    expected_schema = os.environ.get("PROOFMESH_EXPECTED_SCHEMA")
+    require(not upgrade or (expected_schema and expected_schema.isdigit()
+                            and int(expected_schema) > old_pins["schema_version"]),
+            "set PROOFMESH_EXPECTED_SCHEMA to the target manifest's highest migration")
     # The HTTP checks target this machine. Never send a test credential to a
     # local port when the published service actually lives on a remote engine.
     try:
@@ -195,9 +271,9 @@ def main():
     base = ["docker", "compose", "--env-file", "/dev/null",
             "-f", str(ROOT / "compose.yml"), "-p", project]
 
-    def run(label, args, timeout=15, stdin=None):
+    def compose(label, *args, timeout=15, stdin=None):
         try:
-            result = subprocess.run(args, cwd=ROOT, env=env, input=stdin,
+            result = subprocess.run([*base, *args], cwd=ROOT, env=env, input=stdin,
                                     capture_output=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             raise SmokeError(f"{label} timed out after {timeout}s") from None
@@ -205,61 +281,6 @@ def main():
             raise SmokeError(f"{label} failed ({type(exc).__name__})") from None
         require(result.returncode == 0, f"{label} failed (exit {result.returncode})")
         return result
-
-    def compose(label, *args, timeout=15, stdin=None):
-        return run(label, [*base, *args], timeout=timeout, stdin=stdin)
-
-    def inspect_service(service):
-        raw_id = compose(f"{service} container id", "ps", "-q", service).stdout.strip()
-        require(re.fullmatch(rb"[0-9a-f]{12,64}", raw_id) is not None,
-                f"expected exactly one running container for {service}")
-        raw = run(f"inspect {service}", ["docker", "inspect", raw_id.decode("ascii")]).stdout
-        try:
-            records = json.loads(raw)
-        except ValueError:
-            raise SmokeError(f"could not parse inspect output for {service}") from None
-        require(isinstance(records, list) and len(records) == 1,
-                f"inspect did not return exactly one container for {service}")
-        return records[0], raw
-
-    def check_runtime_isolation(token):
-        """Inspect running containers without ever echoing their configuration."""
-        state_volume = f"{project}_state"
-        artifacts_volume = f"{project}_artifacts"
-        records = {}
-        for service in ("host", "web", "db"):
-            record, raw = inspect_service(service)
-            records[service] = record
-            # Covers Config.Env, Config.Cmd/Entrypoint, State.Health.Log and
-            # every other field in one place; the token value stays out of
-            # assertion messages.
-            require(token not in raw, f"Host token leaked into inspect output for {service}")
-        host = records["host"]
-        environment = (host.get("Config") or {}).get("Env") or []
-        require(not any(isinstance(entry, str) and
-                        entry.split("=", 1)[0] == "PROOFMESH_RUST_HOST_TOKEN"
-                        for entry in environment),
-                "Host container configuration must not carry the token environment variable")
-        health = ((host.get("State") or {}).get("Health") or {})
-        require(health.get("Status") == "healthy", "Host container is not healthy")
-        mounts = {
-            service: {mount.get("Destination"): mount
-                      for mount in (records[service].get("Mounts") or [])}
-            for service in records
-        }
-        state = mounts["host"].get("/state")
-        require(state is not None and state.get("Type") == "volume" and
-                state.get("Name") == state_volume,
-                "Host must mount the project state volume at /state")
-        for service in mounts:
-            for mount in mounts[service].values():
-                if service != "host":
-                    require(mount.get("Destination") != "/state" and
-                            mount.get("Name") != state_volume,
-                            f"{service} must not mount the Host state volume")
-                require(mount.get("Destination") != "/artifacts" and
-                        mount.get("Name") != artifacts_volume,
-                        f"{service} must not mount the artifacts volume")
 
     def host(*args, timeout=15):
         return compose(f"host {args[0]}", "exec", "-T", "host", *args, timeout=timeout).stdout
@@ -271,9 +292,27 @@ def main():
         return compose("psql", "exec", "-T", "db", "psql", "-XAtq", "-U", "proofmesh",
                        "-d", "proofmesh", "-v", "ON_ERROR_STOP=1", stdin=statement.encode()).stdout
 
-    def start(previous=None):
-        phase = "cold start" if previous is None else "recreation"
+    def assert_image_revisions(pins, selected=None):
+        # Verify both actual selected images before running them. CI supplies
+        # full source SHA labels for both normal and rollback image pairs.
+        selected = selected or {key: env[key] for key in
+                                ("PROOFMESH_HOST_IMAGE", "PROOFMESH_WEB_IMAGE")}
+        for image_key, pin_key in (("PROOFMESH_HOST_IMAGE", "engine_commit"),
+                                   ("PROOFMESH_WEB_IMAGE", "web_commit")):
+            try:
+                revision = subprocess.check_output(
+                    ["docker", "image", "inspect", "--format",
+                     '{{index .Config.Labels "org.opencontainers.image.revision"}}',
+                     selected[image_key]],
+                    env=env, stderr=subprocess.PIPE, timeout=15,
+                ).decode().strip()
+            except (OSError, subprocess.SubprocessError):
+                raise SmokeError(f"could not inspect {image_key}") from None
+            require(revision == pins[pin_key], f"{image_key} source revision does not match pins")
+
+    def start(phase, pins, previous=None):
         print(f"{project} {phase}", flush=True)
+        assert_image_revisions(pins)
         compose("stack startup", "up", "-d", "--pull", "never", "--force-recreate",
                 "--wait", "--wait-timeout", "120", timeout=150)
         address, _, port = compose("web port", "port", "web", "8080").stdout.strip().partition(b":")
@@ -287,26 +326,105 @@ def main():
         token = host("cat", "/state/host.token").strip()
         require(re.fullmatch(rb"[A-Za-z0-9_-]+", token), "missing or malformed Host token")
         require(previous is None or previous == token, "Host token changed on recreation")
-        logs = compose("Host logs", "logs", "--no-color", "host")
-        output = logs.stdout + logs.stderr
-        expected = 1 if previous is None else 0
-        require(output.count(token) == expected, f"expected {expected} Host token disclosures")
-        require(output.count("已生成 Host 管理令牌".encode()) == expected,
-                f"expected {expected} first-run notices")
-        check_runtime_isolation(token)
+        check_containers(compose, env, project, token)
         host("pm-host", "--check-migrations", timeout=30)
-        check_web(int(port), token.decode("ascii"))
+        runtime = check_web(int(port), token.decode("ascii"))
+        check_logs(compose, token, env["POSTGRES_PASSWORD"].encode(), previous is None)
+        require(runtime.get("commit") == pins["engine_commit"], "running Host commit does not match pins")
+        if "version" in pins:
+            require(runtime.get("version") == pins["version"], "unexpected baseline Host version")
         return token
+
+    def rollback_web_only(host_image, web_image, host_pins, web_pins, token):
+        print(f"{project} web-only rollback", flush=True)
+        selected = {"PROOFMESH_HOST_IMAGE": host_image, "PROOFMESH_WEB_IMAGE": web_image}
+        assert_image_revisions({"engine_commit": host_pins["engine_commit"],
+                                "web_commit": web_pins["web_commit"]}, selected)
+        env.update(selected)
+        compose("web-only rollback", "up", "-d", "--pull", "never", "--force-recreate",
+                "--no-deps", "--wait", "web", timeout=120)
+        require(host("id", "-u").strip() == b"1000", "Host stopped during Web rollback")
+        require(web("id", "-u").strip() == b"1000", "rolled-back Web must run as UID 1000")
+        address, _, port = compose("rolled-back Web port", "port", "web", "8080").stdout.strip().partition(b":")
+        require(address == b"127.0.0.1" and port.isdigit() and 0 < int(port) <= 65535,
+                "expected a published loopback port after Web rollback")
+        conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=5)
+        try:
+            conn.request("GET", "/healthz")
+            response = conn.getresponse()
+            response.read()
+            require(response.status == 200, "historical Web image failed /healthz after rollback")
+            auth_value = authorization_header(token)
+            request_headers = dict()
+            request_headers["".join(("Author", "ization"))] = auth_value
+            conn.request("GET", "/api/health", headers=request_headers)
+            response = conn.getresponse()
+            response.read()
+            require(response.status == 200, "historical Web image failed authenticated Host proxy")
+        except (OSError, http.client.HTTPException):
+            raise SmokeError("historical Web image failed live rollback checks") from None
+        finally:
+            conn.close()
+        check_containers(compose, env, project, token)
+        check_logs(compose, token, env["POSTGRES_PASSWORD"].encode(), False)
 
     marker = secrets.token_hex(16)
     compose("PostgreSQL image", "pull", "--policy", "missing", "db", timeout=600)
     try:
-        token = start()
+        if upgrade:
+            # Start the original Host/console pair, not the new binary pointed
+            # at an empty database. Stop Host/Web before inserting the fixture
+            # so the old background workers cannot mutate it during the test.
+            env.update(old_images)
+            token = start("v4.2.1 baseline", old_pins)
+            require(sql("SELECT max(version) FROM schema_migrations;").strip()
+                    == str(old_pins["schema_version"]).encode(),
+                    "baseline database did not have the expected old migrations")
+            require(sql("SELECT EXISTS (SELECT 1 FROM information_schema.columns "
+                        "WHERE table_schema='public' AND table_name='tasks' AND column_name='merge_mode');")
+                    .strip() == b"f", "baseline unexpectedly has the new schema")
+            old_ledger = sql("SELECT version, name, checksum FROM schema_migrations ORDER BY version;")
+            compose("stop old Host and Web", "stop", "host", "web", timeout=60)
+            sql("INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,tags,dispatch_enabled) "
+                "VALUES ('pm-upgrade-smoke','UpgradeSmoke','True','[]','lean',"
+                "'[\"goldbach:catalogue-paused\"]',1);")
+        else:
+            token = start("cold start", target_pins)
+
         sql("CREATE TABLE public._pm_stack_smoke (marker text);"
             f"INSERT INTO public._pm_stack_smoke VALUES ('{marker}');")
-        start(token)
+
+        if upgrade:
+            # Keep the same PostgreSQL and state volumes; only switch the
+            # two application images. Entrypoint must perform real migration.
+            env.update(target_images)
+            start("upgrade to pinned release", target_pins, token)
+            require(sql("SELECT max(version) FROM schema_migrations;").strip()
+                    == expected_schema.encode(), "target migration ledger is incomplete")
+            require(sql(f"SELECT version, name, checksum FROM schema_migrations WHERE version <= "
+                        f"{old_pins['schema_version']} ORDER BY version;") == old_ledger,
+                    "existing migration ledger changed")
+            # Migration 0039 removes the legacy tag; 0045 introduces merge_mode.
+            # Verify old business data, not just an unrelated marker table.
+            preserved = sql("SELECT module_name, frozen_statement, dispatch_enabled, pause_reason, "
+                            "tags::jsonb, merge_mode, merged_manifest_json IS NULL FROM tasks "
+                            "WHERE task_id='pm-upgrade-smoke';").strip()
+            require(preserved == b"UpgradeSmoke|True|0|catalogue_paused|[]|single_file|t",
+                    "existing task data was lost or migration transforms did not apply")
+            if rollback_web_image:
+                rollback_web_only(target_images["PROOFMESH_HOST_IMAGE"], rollback_web_image,
+                                  target_pins, old_pins, token)
+                env.update(target_images)
+
+        start("recreation", target_pins, token)
         require(sql("SELECT marker FROM public._pm_stack_smoke;").strip() == marker.encode(),
                 "database marker did not persist")
+        if upgrade:
+            require(sql("SELECT max(version) FROM schema_migrations;").strip()
+                    == expected_schema.encode(), "migration ledger changed after restart")
+            require(sql("SELECT count(*) FROM tasks WHERE task_id='pm-upgrade-smoke' "
+                        "AND pause_reason='catalogue_paused' AND merge_mode='single_file';")
+                    .strip() == b"1", "migrated task did not persist")
     finally:
         failed = sys.exc_info()[0] is not None
         try:

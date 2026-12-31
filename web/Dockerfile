@@ -7,7 +7,7 @@
 #
 #   docker buildx build \
 #     --file web/Dockerfile \
-#     --build-arg WEB_COMMIT="$(git -C ../proofmesh-web rev-parse --short=12 HEAD)" \
+#     --build-arg WEB_COMMIT="$(git -C ../proofmesh-web rev-parse HEAD)" \
 #     --build-arg WEB_VERSION="0.0.0-local" \
 #     --tag proofmesh-daemon:web-local \
 #     ../proofmesh-web
@@ -15,16 +15,9 @@
 # The same recipe publishes linux/amd64 and linux/arm64 from CI (see
 # .github/workflows/images.yml).
 #
-# Release builds should pin immutable multi-arch manifest-list digests via:
-#   docker buildx imagetools inspect node:22-alpine --format '{{.Manifest.Digest}}'
-#   docker buildx imagetools inspect caddy:2-alpine --format '{{.Manifest.Digest}}'
-# and pass:
-#   --build-arg NODE_IMAGE=node:22-alpine@sha256:<digest>
-#   --build-arg CADDY_IMAGE=caddy:2-alpine@sha256:<digest>
-
-# PIN_BASE_DIGEST: replace default tags with @sha256:<multi-arch-digest> for release builds.
-ARG NODE_IMAGE=node:22-alpine
-ARG CADDY_IMAGE=caddy:2-alpine
+# Update these multi-arch indices together with the Host and PG16 pins.
+ARG NODE_IMAGE=node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400
+ARG CADDY_IMAGE=caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
 
 FROM ${NODE_IMAGE} AS build
 WORKDIR /src
@@ -47,9 +40,13 @@ LABEL org.opencontainers.image.title="ProofMesh console" \
       org.opencontainers.image.version="${WEB_VERSION}" \
       org.proofmesh.daemon.version="${DAEMON_VERSION}"
 
-RUN addgroup -g 1000 -S caddy \
+# Port 8080 needs no file capability. Leaving +ep on the binary prevents
+# exec when Compose drops the entire capability bounding set.
+RUN setcap -r /usr/bin/caddy \
+    && addgroup -g 1000 -S caddy \
     && adduser -u 1000 -S -G caddy -h /srv -s /sbin/nologin caddy \
     && mkdir -p /tmp/caddy/config /tmp/caddy/data \
+    && chmod 0700 /tmp/caddy \
     && chown -R 1000:1000 /tmp/caddy
 
 COPY --from=build --chown=1000:1000 /src/dist /srv
@@ -65,26 +62,31 @@ ENV XDG_CONFIG_HOME=/tmp/caddy/config \
 COPY --chmod=0555 <<'SH' /usr/local/bin/web-entrypoint.sh
 #!/bin/sh
 set -eu
+umask 077
+
+# Caddy forwards credentials to internal services only. Docker can inject
+# client proxy settings even for standalone runs or explicit env overrides.
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+export NO_PROXY='*' no_proxy='*'
 
 mkdir -p /tmp/caddy/config /tmp/caddy/data
 
+validate_upstream() {
+    if [ "$(printf '%s\n' "$2" | wc -l)" -ne 1 ] ||
+        ! printf '%s\n' "$2" | grep -Eq '^(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?):[1-9][0-9]{0,4}$' ||
+        [ "${2##*:}" -gt 65535 ]; then
+        echo "invalid $1 (expected single-line host:port)" >&2
+        exit 2
+    fi
+}
+
+validate_upstream PROOFMESH_UPSTREAM "${PROOFMESH_UPSTREAM:-}"
 if [ -n "${PROOFMESH_VERIFIER_UPSTREAM:-}" ]; then
-	if [ "$(printf '%s\n' "$PROOFMESH_VERIFIER_UPSTREAM" | wc -l)" -ne 1 ] \
-		|| ! printf '%s\n' "$PROOFMESH_VERIFIER_UPSTREAM" | grep -Eq '^(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?):[0-9]{1,5}$'; then
-		echo "invalid PROOFMESH_VERIFIER_UPSTREAM (expected single-line host:port)" >&2
-		exit 2
-	fi
-	port="${PROOFMESH_VERIFIER_UPSTREAM##*:}"
-	case "$port" in
-		0*)
-			echo "invalid PROOFMESH_VERIFIER_UPSTREAM port (must be 1-65535)" >&2
-			exit 2
-			;;
-	esac
-	if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
-		echo "invalid PROOFMESH_VERIFIER_UPSTREAM port (must be 1-65535)" >&2
-		exit 2
-	fi
+    validate_upstream PROOFMESH_VERIFIER_UPSTREAM "$PROOFMESH_VERIFIER_UPSTREAM"
+    if [ "${PROOFMESH_VERIFIER_UPSTREAM##*:}" = 8791 ]; then
+        echo "invalid PROOFMESH_VERIFIER_UPSTREAM (internal listener)" >&2
+        exit 2
+    fi
 	cat <<'EOF' > /tmp/caddy/verifier-matchers.caddy
 	@workerPost {
 		path /v1/capacity /v1/resource-claim /v1/start /v1/decline /v1/claim /v1/payload /v1/runner-payload /v1/renew /v1/complete /v1/enroll /v1/draft/enroll /v1/draft/plan
@@ -166,7 +168,13 @@ COPY --chmod=0444 <<'CADDY' /etc/caddy/Caddyfile
 	@accountPage {
 		path /auth/github/account
 		method GET
-		header Accept *text/html*
+		# Match the Host's prefers_html: ignore q=0 items and prefer explicit JSON.
+		expression `{http.request.header.Accept}.split(',').exists(item,
+			item.matches(r'(?i)^\s*text/html\s*(;|$)') &&
+			!item.matches(r'(?i);\s*q\s*=\s*0(\.0*)?\s*(;|$)')) &&
+			!{http.request.header.Accept}.split(',').exists(item,
+			item.matches(r'(?i)^\s*application/json\s*(;|$)') &&
+			!item.matches(r'(?i);\s*q\s*=\s*0(\.0*)?\s*(;|$)'))`
 	}
 	@authOther path /auth /auth/*
 	# Host-owned API and root installer redirects ONLY. Dead /client.pyz*,
@@ -217,8 +225,8 @@ COPY --chmod=0444 <<'CADDY' /etc/caddy/Caddyfile
 		}
 
 		# Same-origin split on /auth/github/account:
-		#   GET with Accept: *text/html* -> SPA /index.html (no-store + Vary: Accept)
-		#   POST or non-HTML GET         -> Host upstream (64 KiB cap + no-store + Vary: Accept)
+		#   GET accepting HTML without JSON -> SPA /index.html (no-store + Vary: Accept)
+		#   POST or other GET              -> Host upstream (64 KiB cap + no-store + Vary: Accept)
 		handle @accountPage {
 			route {
 				header Cache-Control "no-store"
@@ -277,6 +285,6 @@ USER 1000:1000
 EXPOSE 8080
 
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=5 \
-	CMD wget -q -O - http://127.0.0.1:8080/healthz >/dev/null || exit 1
+	CMD wget -Y off -q -O - http://127.0.0.1:8080/healthz >/dev/null || exit 1
 
 ENTRYPOINT ["/usr/local/bin/web-entrypoint.sh"]
