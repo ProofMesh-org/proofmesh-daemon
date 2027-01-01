@@ -39,4 +39,4 @@ docker compose up -d --wait --no-build pmev-shadow operator-local
 
 ## 隔离验收
 
-见 [PMEV Docker](../.github/workflows/pmev.yml)。仅在一次性 Linux runner 上运行。上游测试工具生成签名 Init 库，真实内核挂接后向影子入口提交一条固定请求。旧 PMV 是只签失败结果的 HTTP 夹具，候选必须实际收单。站方 Worker 单独执行离线 benchmark。无外部任务、正式签发、真实 Host 回调或公网包下载验收。
+见 [PMEV Docker](../.github/workflows/ci.yml)。仅在一次性 Linux runner 上运行。上游测试工具生成签名 Init 库，真实内核挂接后向影子入口提交一条固定请求。旧 PMV 是只签失败结果的 HTTP 夹具，候选必须实际收单。站方 Worker 单独执行离线 benchmark。无外部任务、正式签发、真实 Host 回调或公网包下载验收。
