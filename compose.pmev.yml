@@ -1,0 +1,153 @@
+# Staging only. Uncomment include in compose.yml after provisioning the inputs.
+services:
+  pmev-server:
+    image: proofmesh-daemon:pmev-server-97289e40be681a65684522691770319feed0cd66
+    pull_policy: never
+    restart: unless-stopped
+    command: ["server"]
+    healthcheck:
+      test: ["CMD", "curl", "--noproxy", "*", "-fsS", "http://127.0.0.1:19791/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    cgroup: private
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETUID, SETGID]
+    security_opt:
+      - no-new-privileges:true
+      - writable-cgroups=true
+      - apparmor=pmev-worker
+      - systempaths=unconfined
+      - seccomp=${PMEV_SOURCE:-../ProofMesh-Edge-Verifier}/deploy/docker/worker-seccomp.json
+    mem_limit: 12g
+    memswap_limit: 12g
+    cpus: 2
+    pids_limit: 512
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    stop_grace_period: 16m
+    environment:
+      TMPDIR: /tmp
+      PM_VERIFY_STATE: /var/lib/pmev-server
+      PM_VERIFY_BIND: 127.0.0.1:19791
+      PM_VERIFY_CAPABILITY: lean4:l1
+      PM_VERIFY_HOLD_QUARANTINE_NOTICES: "1"
+      PM_VERIFY_EDGE_BIND: 127.0.0.1:19792
+      PM_VERIFY_EDGE_ENVIRONMENTS: /etc/pmev/config/environments.json
+      PM_VERIFY_EDGE_PACK_TRUST_ROOT: /etc/pmev/config/pack-trust.json
+      PM_VERIFY_CENTRAL_REVIEW: /etc/pmev/config/central.json
+    volumes:
+      - pmev-server-state:/var/lib/pmev-server
+      - type: bind
+        source: ${PMEV_DIR:-./.env.pmev}/server.env
+        target: /etc/pmev/server.env
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${PMEV_DIR:-./.env.pmev}/config
+        target: /etc/pmev/config
+        read_only: true
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=1g
+
+  pmev-shadow:
+    image: proofmesh-daemon:pmev-server-97289e40be681a65684522691770319feed0cd66
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      pmev-server:
+        condition: service_healthy
+    network_mode: service:pmev-server
+    command: ["shadow"]
+    healthcheck:
+      test: ["CMD", "curl", "--noproxy", "*", "-fsS", "http://127.0.0.1:18781/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID]
+    security_opt:
+      - no-new-privileges:true
+      - apparmor=pmev-worker
+    mem_limit: 1g
+    memswap_limit: 1g
+    cpus: 1
+    pids_limit: 64
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    stop_grace_period: 60s
+    environment:
+      TMPDIR: /tmp
+      PM_SHADOW_STATE: /var/lib/pmev-shadow
+      PM_SHADOW_LANES: L1
+      PM_SHADOW_L1_BIND: 0.0.0.0:18781
+      PM_SHADOW_ALLOW_NON_LOOPBACK: "1"
+      PM_SHADOW_L1_CANDIDATE_URL: http://127.0.0.1:19791
+    volumes:
+      - pmev-shadow-state:/var/lib/pmev-shadow
+      - type: bind
+        source: ${PMEV_DIR:-./.env.pmev}/shadow.env
+        target: /etc/pmev/shadow.env
+        read_only: true
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+
+  operator-local:
+    image: proofmesh-local/pmev-worker:97289e40be681a65684522691770319feed0cd66
+    pull_policy: never
+    platform: linux/amd64
+    build:
+      context: https://github.com/ProofMesh-org/ProofMesh-Edge-Verifier.git#97289e40be681a65684522691770319feed0cd66
+      dockerfile: deploy/docker/Dockerfile
+    network_mode: service:pmev-server
+    depends_on:
+      pmev-server:
+        condition: service_healthy
+    runtime: runc
+    cgroup: private
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETUID, SETGID]
+    security_opt:
+      - no-new-privileges=true
+      - writable-cgroups=true
+      - seccomp=${PMEV_SOURCE:-../ProofMesh-Edge-Verifier}/deploy/docker/worker-seccomp.json
+      - apparmor=pmev-worker
+      - systempaths=unconfined
+    environment:
+      HOME: /home/worker
+      PMEV_REQUIRE_SANDBOX: "1"
+    mem_limit: 8g
+    memswap_limit: 8g
+    cpus: 2
+    pids_limit: 512
+    stop_grace_period: 2m
+    entrypoint: ["/bin/sh", "/entry.sh"]
+    command: ["start"]
+    volumes:
+      - operator-home:/home/worker
+      - type: bind
+        source: ${PMEV_DIR:-./.env.pmev}/operator/lean-4.36.0
+        target: /tools/lean-4.36.0
+        read_only: true
+        bind: {create_host_path: false}
+    secrets:
+      - source: operator-token
+        target: token
+secrets:
+  operator-token:
+    file: ${PMEV_DIR:-./.env.pmev}/operator/token
+volumes:
+  operator-home: {}
+  pmev-server-state: {}
+  pmev-shadow-state: {}

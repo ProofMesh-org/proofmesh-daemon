@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Never reuse an operator's configuration.
 set -euo pipefail
+umask 022  # Public test artifacts must be readable by the non-root container user.
 here=$(cd "$(dirname "$0")" && pwd)
 src=${PMEV_SOURCE:?set PMEV_SOURCE}
 work=${1:?usage: prepare-test.sh ABSOLUTE_NEW_DIRECTORY}
