@@ -12,6 +12,10 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+DATABASE_LAYOUTS = {
+    16: ("/var/lib/postgresql/data", "/var/lib/postgresql/data"),
+    18: ("/var/lib/postgresql/18/docker", "/var/lib/postgresql"),
+}
 
 
 class SmokeError(Exception):
@@ -179,7 +183,7 @@ def check_web(port, token):
     return runtime
 
 
-def check_containers(compose, env, project, token):
+def check_containers(compose, env, project, token, db_major=None):
     """Inspect the running containers, including image defaults and actual mounts."""
     for service in ("host", "web", "db"):
         cid = compose("container ID", "ps", "-q", service).stdout.strip()
@@ -210,6 +214,12 @@ def check_containers(compose, env, project, token):
                         "invalid Host state mount")
             else:
                 require(not state, f"{service} has access to Host state")
+            if service == "db" and db_major:
+                volume = env.get("PROOFMESH_DB_VOLUME", project + "_db")
+                require(len(mounts) == 1 and mounts[0]["Type"] == "volume" and mounts[0]["RW"]
+                        and mounts[0]["Name"] == volume
+                        and mounts[0]["Destination"] == DATABASE_LAYOUTS[db_major][1],
+                        "invalid PostgreSQL data volume mount")
         except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
             raise SmokeError(f"could not inspect {service}") from None
 
@@ -307,19 +317,33 @@ def main():
     env.update(POSTGRES_PASSWORD=secrets.token_urlsafe(32),
                PROOFMESH_BIND="127.0.0.1", PROOFMESH_PORT="0")
     base = ["docker", "compose", "--env-file", "/dev/null",
-            "-f", str(ROOT / "compose.yml"), "-p", project]
+            "-f", str(ROOT / "compose.yml")]
+    major = 16 if upgrade else 18
 
-    def compose(label, *args, timeout=15, stdin=None, start_new_session=False):
+    def compose(label, *args, timeout=15, stdin=None, start_new_session=False, expect_refusal=False):
+        files = ["-f", str(ROOT / "compose.pg16.yml")] if major == 16 else []
         try:
-            result = subprocess.run([*base, *args], cwd=ROOT, env=env, input=stdin,
+            result = subprocess.run([*base, *files, "-p", project, *args], cwd=ROOT, env=env, input=stdin,
                                     capture_output=True, timeout=timeout,
                                     start_new_session=start_new_session)
         except subprocess.TimeoutExpired:
             raise SmokeError(f"{label} timed out after {timeout}s") from None
         except OSError as exc:
             raise SmokeError(f"{label} failed ({type(exc).__name__})") from None
-        require(result.returncode == 0, f"{label} failed (exit {result.returncode})")
+        if expect_refusal:
+            require(result.returncode != 0 and b"refusing legacy volume" in result.stderr + result.stdout,
+                    "PG18 did not explicitly reject the old PG16 volume")
+        else:
+            require(result.returncode == 0, f"{label} failed (exit {result.returncode})")
         return result
+
+    def cleanup(*args, **kwargs):
+        # After logical restore, down sees only the new database volume.
+        try:
+            compose(*args, **kwargs)
+        finally:
+            if env.pop("PROOFMESH_DB_VOLUME", None):
+                compose(*args, **kwargs)
 
     def host(*args, timeout=15):
         return compose(f"host {args[0]}", "exec", "-T", "host", *args, timeout=timeout).stdout
@@ -330,6 +354,12 @@ def main():
     def sql(statement):
         return compose("psql", "exec", "-T", "db", "psql", "-XAtq", "-U", "proofmesh",
                        "-d", "proofmesh", "-v", "ON_ERROR_STOP=1", stdin=statement.encode()).stdout
+
+    def check_database():
+        expected = f"{major}|{DATABASE_LAYOUTS[major][0]}".encode()
+        actual = sql("SELECT current_setting('server_version_num')::int / 10000, "
+                     "current_setting('data_directory');").strip()
+        require(actual == expected, f"expected PostgreSQL {major} and its native data directory")
 
     def assert_image_revisions(pins, selected=None):
         # Verify both actual selected images before running them. CI supplies
@@ -365,7 +395,8 @@ def main():
         token = host("cat", "/state/host.token").strip()
         require(re.fullmatch(rb"[A-Za-z0-9_-]+", token), "missing or malformed Host token")
         require(previous is None or previous == token, "Host token changed on recreation")
-        check_containers(compose, env, project, token)
+        check_database()
+        check_containers(compose, env, project, token, major)
         host("pm-host", "--check-migrations", timeout=30)
         runtime = check_web(int(port), token.decode("ascii"))
         check_logs(compose, token, env["POSTGRES_PASSWORD"].encode(), previous is None)
@@ -404,12 +435,22 @@ def main():
             raise SmokeError("historical Web image failed live rollback checks") from None
         finally:
             conn.close()
-        check_containers(compose, env, project, token)
+        check_containers(compose, env, project, token, major)
         check_logs(compose, token, env["POSTGRES_PASSWORD"].encode(), False)
 
+    def check_persistence():
+        require(sql("SELECT marker FROM public._pm_stack_smoke;").strip() == marker.encode(),
+                "database marker did not persist")
+        if upgrade:
+            require(sql(ledger_query) == upgraded_ledger, "migration ledger changed")
+            require(sql("SELECT count(*) FROM tasks WHERE task_id='pm-upgrade-smoke' "
+                        "AND pause_reason='catalogue_paused' AND merge_mode='single_file';")
+                    .strip() == b"1", "migrated task did not persist")
+
+    ledger_query = "SELECT version, name, checksum FROM schema_migrations ORDER BY version;"
     marker = secrets.token_hex(16)
     compose("PostgreSQL image", "pull", "--policy", "missing", "db", timeout=600)
-    with disposable_stack(project, compose):
+    with disposable_stack(project, cleanup):
         if upgrade:
             # Start the original Host/console pair, not the new binary pointed
             # at an empty database. Stop Host/Web before inserting the fixture
@@ -422,7 +463,7 @@ def main():
             require(sql("SELECT EXISTS (SELECT 1 FROM information_schema.columns "
                         "WHERE table_schema='public' AND table_name='tasks' AND column_name='merge_mode');")
                     .strip() == b"f", "baseline unexpectedly has the new schema")
-            old_ledger = sql("SELECT version, name, checksum FROM schema_migrations ORDER BY version;")
+            old_ledger = sql(ledger_query)
             compose("stop old Host and Web", "stop", "host", "web", timeout=60)
             sql("INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,tags,dispatch_enabled) "
                 "VALUES ('pm-upgrade-smoke','UpgradeSmoke','True','[]','lean',"
@@ -450,20 +491,41 @@ def main():
                             "WHERE task_id='pm-upgrade-smoke';").strip()
             require(preserved == b"UpgradeSmoke|True|0|catalogue_paused|[]|single_file|t",
                     "existing task data was lost or migration transforms did not apply")
+            upgraded_ledger = sql(ledger_query)
             if rollback_web_image:
                 rollback_web_only(target_images["PROOFMESH_HOST_IMAGE"], rollback_web_image,
                                   target_pins, old_pins, token)
                 env.update(target_images)
 
         start("recreation", target_pins, token)
-        require(sql("SELECT marker FROM public._pm_stack_smoke;").strip() == marker.encode(),
-                "database marker did not persist")
+        check_persistence()
         if upgrade:
-            require(sql("SELECT max(version) FROM schema_migrations;").strip()
-                    == expected_schema.encode(), "migration ledger changed after restart")
-            require(sql("SELECT count(*) FROM tasks WHERE task_id='pm-upgrade-smoke' "
-                        "AND pause_reason='catalogue_paused' AND merge_mode='single_file';")
-                    .strip() == b"1", "migrated task did not persist")
+            # A one-off container exercises the real guard without a restart loop.
+            compose("stop PG16 stack", "stop", "web", "host", "db", timeout=90)
+            major = 18
+            compose("PostgreSQL 18 image", "pull", "--policy", "missing", "db", timeout=600)
+            compose("PG18 old-volume refusal", "run", "--rm", "--no-deps", "-T", "db",
+                    timeout=90, expect_refusal=True)
+            major = 16
+            start("PG16 recovery after PG18 refusal", target_pins, token)
+            check_persistence()
+
+            compose("stop writers", "stop", "web", "host", timeout=60)
+            archive = compose("PG16 backup", "exec", "-T", "db", "pg_dump", "-Fc",
+                              "-U", "proofmesh", "-d", "proofmesh", timeout=120).stdout
+            compose("stop PG16", "stop", "db", timeout=60)
+            major = 18
+            env["PROOFMESH_DB_VOLUME"] = project + "_db_pg18"
+            compose("fresh PG18", "up", "-d", "--pull", "never", "--wait", "db", timeout=150)
+            check_database()
+            compose("PG18 restore", "exec", "-T", "db", "pg_restore", "--exit-on-error",
+                    "--single-transaction", "--no-owner", "--no-privileges",
+                    "-U", "proofmesh", "-d", "proofmesh", stdin=archive, timeout=120)
+            check_persistence()
+            start("PG18 restored data", target_pins, token)
+            check_persistence()
+            start("PG18 recreation", target_pins, token)
+            check_persistence()
     print("Full-stack smoke passed.")
 
 

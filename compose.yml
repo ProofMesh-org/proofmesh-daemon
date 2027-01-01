@@ -13,14 +13,40 @@ name: proofmesh
 
 services:
   db:
-    image: postgres:${POSTGRES_VERSION:-16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084}
+    image: postgres:18@sha256:6ffe8a1f493d046f17c6ba72238347d9b9c63bf90d1dd385ecee394942eaf8bc
     restart: unless-stopped
+    # PG18 stores data below /var/lib/postgresql/18/docker. Check the mounted
+    # volume before the official entrypoint can initialize or change it.
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |-
+        root=$$PGDATA
+        if [ "$$PG_MAJOR" = 18 ]; then
+          root=/var/lib/postgresql
+          if [ -e "$$root/PG_VERSION" ]; then
+            echo 'refusing legacy volume; use compose.pg16.yml for PostgreSQL 16' >&2
+            exit 1
+          fi
+        fi
+        contents=$$(ls -A "$$root")
+        if [ -n "$$contents" ]; then
+          [ "$$(cat "$$PGDATA/PG_VERSION" 2>/dev/null)" = "$$PG_MAJOR" ] &&
+            [ -d "$$PGDATA/base" ] && [ -d "$$PGDATA/global" ] || {
+              echo 'refusing incompatible or incomplete PostgreSQL volume' >&2
+              exit 1
+            }
+        fi
+        exec docker-entrypoint.sh postgres
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-proofmesh}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: ${POSTGRES_DB:-proofmesh}
     volumes:
-      - db:/var/lib/postgresql/data
+      - type: volume
+        source: db
+        target: /var/lib/postgresql
+        volume:
+          nocopy: true
     healthcheck:
       test: ["CMD-SHELL", 'pg_isready -h 127.0.0.1 -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
       interval: 5s
@@ -92,7 +118,8 @@ services:
       start_period: 5s
 
 volumes:
-  db: {}
+  db:
+    name: ${PROOFMESH_DB_VOLUME:-${COMPOSE_PROJECT_NAME:-proofmesh}_db}
   # Host 私有卷：仅 host.token（0600），由 entrypoint 首启生成并打印一次。
   # 不挂给 web，也不挂给任何独立部署的 verifier。
   state: {}

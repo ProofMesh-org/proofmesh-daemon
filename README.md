@@ -18,11 +18,12 @@ ProofMesh 的**服务端打包与部署**仓：镜像、compose 编排、entrypo
             └────────────┬──────────────┘
                          ▼
             ┌───────────────────────────┐
-            │ db    PostgreSQL 16        │
+            │ db    PostgreSQL 18        │
             └───────────────────────────┘
 ```
 
 - 默认启动 `db`、`host`、`web`。使用现有 PostgreSQL 时请按[外接数据库](#外接数据库)的步骤只启动后两个服务。
+- 新安装的本地数据库默认是 PostgreSQL 18。已有 PostgreSQL 16 数据卷请在首次启动前按[数据库版本与旧卷迁移](#数据库版本与旧卷迁移)选择兼容运行或迁移；默认配置会拒绝旧目录，不能把切换 Compose 默认值当作升级。
 - **控制台与 Host 同源**：`web` 同时托管静态资源并反代 API，TLS 由前置边缘代理终止。
 - **独立验证节点**由用户在自己的设备上安装。默认栈不包含 verifier 或独立验证服务，参见[客户端接入步骤](#独立验证节点)。
 
@@ -48,7 +49,7 @@ docker buildx build --load -f web/Dockerfile \
   -t proofmesh-daemon:web-local ../proofmesh-web
 ```
 
-两个 Dockerfile 和 Compose 默认使用固定的多架构基础镜像摘要。更新摘要时需同时核对 AMD64 和 ARM64。旧 `.env` 中的 `POSTGRES_VERSION=16` 会覆盖固定摘要，移除该覆盖即可使用仓库默认值。
+两个 Dockerfile 和 Compose 默认使用固定的多架构基础镜像摘要。更新摘要时需同时核对 AMD64 和 ARM64。Compose 默认固定 PostgreSQL 18 镜像摘要；`.env` 中的 `POSTGRES_VERSION` 已不再支持，删除旧的 `POSTGRES_VERSION=16` 设置。运行 PostgreSQL 16 必须使用 PG16 Compose overlay，不能通过改镜像版本变量切换已有数据目录。
 
 Host 的主构建上下文为 Engine，命名上下文 `daemon` 提供入口和探针。Rust 编译时嵌入 PostgreSQL 迁移清单。运行镜像保留 Python 标准库用于启动、引导和健康检查。验证节点由参与者单独安装。
 
@@ -76,6 +77,10 @@ Daemon CI 在原生 AMD64 和 ARM64 运行器上构建配套镜像，执行[完�
 
 控制台地址优先取 `PROOFMESH_PUBLIC_URL`，其次取 `PROOFMESH_ORIGIN`，最后根据 `PROOFMESH_BIND` 和 `PROOFMESH_PORT` 推导。对于端口范围或动态端口，请在宿主机运行 `docker compose port web 8080` 查看实际映射。
 
+## 数据库版本与旧卷迁移
+
+新安装的本地数据库默认使用 PG18。已有 PG16 卷请在首次启动默认配置前选择兼容运行或迁移；PG16 兼容配置 需要 Docker Compose 2.24.4 或更高版本，并且每条命令都要带 `-f compose.yml -f compose.pg16.yml`。两个配置共用 `PROOFMESH_DB_VOLUME`；迁移时给 PG18 设一个新卷名，保留相同项目和 `state` 卷。外接数据库仍只启动 `host`、`web`，不切换本地卷。详见[数据库迁移手册](docs/postgres-18-migration.md)。
+
 ## 快速开始
 
 ### 预览控制台
@@ -91,7 +96,7 @@ docker run --rm -p 127.0.0.1:8080:8080 proofmesh-daemon:web-local
 
 ### 使用已有镜像启动完整栈
 
-以下步骤使用栈内的 PostgreSQL 16。首次配置时运行 `(umask 077 && cp .env.example .env)`，然后在本机填写镜像与数据库配置。
+以下步骤使用栈内的 PostgreSQL 18，适用于新安装。已有 PG16 数据卷请先读[数据库版本与旧卷迁移](#数据库版本与旧卷迁移)。首次配置时运行 `(umask 077 && cp .env.example .env)`，然后在本机填写镜像与数据库配置。
 
 - `POSTGRES_PASSWORD` 设置本地数据库的口令。默认连接串直接引用用户名、口令和库名，请使用 URL 安全字符，口令可用 `openssl rand -hex 32` 生成。
 - `PROOFMESH_HOST_IMAGE` 指向 Host 镜像，本地示例使用 `proofmesh-daemon:host-local`。
@@ -163,10 +168,10 @@ docker compose -f compose.verifier.yml stop verifier
 
 1. 记录当前 Daemon 提交、Compose 项目名、环境文件、数据库版本和实际使用的 Host/Web 镜像摘要。保留旧镜像；本地构建时先给旧镜像打独立标签，避免覆盖唯一副本。先[迁移路由白名单](docs/compose-capabilities.md)，核对 `PROOFMESH_CAPABILITIES`。
 2. 暂停外部写入，用原配置执行 `docker compose stop web host`，等待 Host 排空。备份同一时间点的数据库（含迁移记录和业务数据）和私有 `state` 卷，验证可以恢复。外接数据库也需备份。保留原项目名和卷，禁止用 `down -v` 清理生产部署。
-3. 切换到目标 Daemon 版本及匹配的镜像配置，执行[镜像来源检查](#镜像来源检查)。本地构建跳过拉取。保持 PostgreSQL 16，勿通过更换主版本标签升级数据目录。
+3. 切换到目标 Daemon 版本及匹配的镜像配置，执行[镜像来源检查](#镜像来源检查)。本地构建跳过拉取。更新应用时保持当前数据库主版本。升级数据库请另行执行[旧卷迁移](docs/postgres-18-migration.md)。
 4. 根据数据库位置只选一组命令。入口会自动迁移，健康检查和迁移核对均通过后再恢复流量。
 
-栈内数据库（需要更新 PG16 镜像时先执行 `docker compose pull db`）：
+栈内 PG18 使用下列命令。继续使用 PG16 时，请改用[兼容配置](docs/postgres-18-migration.md)中的命令。
 
 ```sh
 docker compose up -d --wait &&
@@ -227,8 +232,8 @@ PROOFMESH_WEB_IMAGE=proofmesh-daemon:web-local \
 python3 tests/smoke_stack.py
 ```
 
-脚本为测试生成随机项目名和数据库口令，只在本机回环地址发布临时端口。它忽略部署用的 `.env` 及外接数据库连接串，按需拉取 `postgres:16`。先从空卷启动，再保留卷重建三个容器。两轮都会检查 Host 的 UID 与文件权限、`pm-host --check-migrations`、控制台 `/join` 和 `/healthz`、经 Web 代理的 `/api/health` 未认证 401 和认证 200。HTTP 检查后核对三服务日志、容器配置与真实挂载。重建后验证数据库标记和管理令牌不变，首启提示不重复。
+脚本为测试生成随机项目名和数据库口令，只在本机回环地址发布临时端口。它忽略部署用的 `.env` 及外接数据库连接串，按需拉取固定摘要的 PostgreSQL 18 镜像。先从空卷启动，再保留卷重建三个容器。两轮都会检查 Host 的 UID 与文件权限、`pm-host --check-migrations`、控制台 `/join` 和 `/healthz`、经 Web 代理的 `/api/health` 未认证 401 和认证 200。HTTP 检查后核对三服务日志、容器配置与真实挂载。重建后验证数据库标记和管理令牌不变，首启提示不重复。
 
-CI 额外构建 `tests/fixtures/upgrade-v4.2.1.json` 固定的旧版 Host/Web 镜像，并给测试传入 `PROOFMESH_UPGRADE_FROM_HOST_IMAGE`、`PROOFMESH_UPGRADE_FROM_WEB_IMAGE` 和从目标 Engine 迁移清单得出的 `PROOFMESH_EXPECTED_SCHEMA`。测试先启动旧版栈，再保留原 PG16 与 state 卷切换到清单中的目标镜像，核对迁移版本、真实任务记录、原有令牌及目标 `/api/runtime` 的提交，再重建一次确认幂等。两种架构都执行这条路径。
+CI 额外构建 `tests/fixtures/upgrade-v4.2.1.json` 固定的旧版 Host/Web 镜像，并给测试传入 `PROOFMESH_UPGRADE_FROM_HOST_IMAGE`、`PROOFMESH_UPGRADE_FROM_WEB_IMAGE` 和从目标 Engine 迁移清单得出的 `PROOFMESH_EXPECTED_SCHEMA`。测试先启动旧版栈，再保留原 PG16 与 state 卷切换到清单中的目标镜像，核对迁移版本、真实任务记录、原有令牌及目标 `/api/runtime` 的提交，再重建一次确认幂等。两种架构还会验证 PG18 拒绝原卷、PG16 恢复运行，并将停写后的逻辑备份还原到新 PG18 卷。重建后核对实际数据目录、挂载卷、迁移账本、任务、持久标记与令牌。
 
-开始创建栈后，无论检查成功、失败，还是收到 `SIGINT` 或 `SIGTERM`，脚本都会尝试对本轮随机生成的 `pm-smoke-…` 项目执行 `docker compose down --volumes`，最多等待 60 秒。若清理失败或进程被 `SIGKILL` 强制终止，请根据日志中的项目名核对残留资源。请勿对保存真实数据的部署运行 `docker compose down -v`。
+开始创建栈后，无论检查成功、失败，还是收到 `SIGINT` 或 `SIGTERM`，脚本都会尝试对本轮随机生成的 `pm-smoke-…` 项目执行 `docker compose down --volumes`，每次最多等待 60 秒。若清理失败或进程被 `SIGKILL` 强制终止，请根据日志中的项目名核对残留资源。请勿对保存真实数据的部署运行 `docker compose down -v`。
