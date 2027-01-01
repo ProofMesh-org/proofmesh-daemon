@@ -1,5 +1,8 @@
 name: proofmesh
 
+# Staging 完成 PMEV 配置后取消下一行注释，prod 保持注释。见 pmev/README.md。
+# include: [compose.pmev.yml]
+
 # 服务端栈：db + host + web。镜像构建步骤见 README。
 #
 #   (umask 077 && cp .env.example .env)  # 首次配置后填写镜像和数据库口令
