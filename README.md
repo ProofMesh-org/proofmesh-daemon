@@ -231,4 +231,4 @@ python3 tests/smoke_stack.py
 
 CI 额外构建 `tests/fixtures/upgrade-v4.2.1.json` 固定的旧版 Host/Web 镜像，并给测试传入 `PROOFMESH_UPGRADE_FROM_HOST_IMAGE`、`PROOFMESH_UPGRADE_FROM_WEB_IMAGE` 和从目标 Engine 迁移清单得出的 `PROOFMESH_EXPECTED_SCHEMA`。测试先启动旧版栈，再保留原 PG16 与 state 卷切换到清单中的目标镜像，核对迁移版本、真实任务记录、原有令牌及目标 `/api/runtime` 的提交，再重建一次确认幂等。两种架构都执行这条路径。
 
-脚本结束时删除该测试项目和其卷。请勿对保存真实数据的部署运行 `docker compose down -v`。
+开始创建栈后，无论检查成功、失败，还是收到 `SIGINT` 或 `SIGTERM`，脚本都会尝试对本轮随机生成的 `pm-smoke-…` 项目执行 `docker compose down --volumes`，最多等待 60 秒。若清理失败或进程被 `SIGKILL` 强制终止，请根据日志中的项目名核对残留资源。请勿对保存真实数据的部署运行 `docker compose down -v`。
