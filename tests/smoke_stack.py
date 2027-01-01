@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Smoke-test a disposable Linux Compose stack with local Host and Web images."""
+from contextlib import contextmanager
 import http.client
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import subprocess
 import sys
 
@@ -226,6 +228,44 @@ def check_logs(compose, token, db_password, first):
                 f"unexpected {service} first-run notice count")
 
 
+@contextmanager
+def disposable_stack(project, compose):
+    """Unwind on the first stop and let the bounded cleanup finish."""
+    handlers = {}
+    interrupted = None
+    cleaning = False
+    completed = False
+
+    def request_stop(signum, frame):
+        nonlocal interrupted
+        if interrupted is None:
+            interrupted = signum
+            if not cleaning:
+                raise SystemExit(128 + signum)
+
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            handlers[sig] = signal.signal(sig, request_stop)
+        yield
+        completed = True
+    finally:
+        cleaning = True
+        try:
+            # A second Ctrl-C targets the foreground process group, including
+            # Compose unless it has its own session. Keep the existing timeout.
+            compose("cleanup", "down", "--volumes", timeout=60, start_new_session=True)
+        except SmokeError as exc:
+            if completed and interrupted is None:
+                raise
+            print(f"{project} {exc}", file=sys.stderr)
+        finally:
+            for sig, previous in handlers.items():
+                signal.signal(sig, previous)
+    if interrupted is not None:
+        # The first stop arrived while cleanup was already in progress.
+        raise SystemExit(128 + interrupted)
+
+
 def main():
     project = "pm-smoke-" + secrets.token_hex(12)
     # Do not inherit external DB URLs, Compose overrides or the operator's .env.
@@ -269,10 +309,11 @@ def main():
     base = ["docker", "compose", "--env-file", "/dev/null",
             "-f", str(ROOT / "compose.yml"), "-p", project]
 
-    def compose(label, *args, timeout=15, stdin=None):
+    def compose(label, *args, timeout=15, stdin=None, start_new_session=False):
         try:
             result = subprocess.run([*base, *args], cwd=ROOT, env=env, input=stdin,
-                                    capture_output=True, timeout=timeout)
+                                    capture_output=True, timeout=timeout,
+                                    start_new_session=start_new_session)
         except subprocess.TimeoutExpired:
             raise SmokeError(f"{label} timed out after {timeout}s") from None
         except OSError as exc:
@@ -368,7 +409,7 @@ def main():
 
     marker = secrets.token_hex(16)
     compose("PostgreSQL image", "pull", "--policy", "missing", "db", timeout=600)
-    try:
+    with disposable_stack(project, compose):
         if upgrade:
             # Start the original Host/console pair, not the new binary pointed
             # at an empty database. Stop Host/Web before inserting the fixture
@@ -423,14 +464,6 @@ def main():
             require(sql("SELECT count(*) FROM tasks WHERE task_id='pm-upgrade-smoke' "
                         "AND pause_reason='catalogue_paused' AND merge_mode='single_file';")
                     .strip() == b"1", "migrated task did not persist")
-    finally:
-        failed = sys.exc_info()[0] is not None
-        try:
-            compose("cleanup", "down", "--volumes", timeout=60)
-        except SmokeError as exc:
-            if not failed:
-                raise
-            print(f"{project} {exc}", file=sys.stderr)
     print("Full-stack smoke passed.")
 
 
