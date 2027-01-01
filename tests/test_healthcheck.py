@@ -1,6 +1,8 @@
 """Exercise the real health probe against a loopback HTTP fixture."""
+from contextlib import redirect_stderr, redirect_stdout
 import http.client
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from io import StringIO
 import os
 from pathlib import Path
 import runpy
@@ -25,6 +27,28 @@ class HealthcheckTests(unittest.TestCase):
         path = patch.object(sys, "path", [str(PROBE.parent), *sys.path])
         path.start()
         self.addCleanup(path.stop)
+
+    def run_probe(self):
+        # Docker stores both streams in State.Health.Log, including on failure.
+        with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+            status = runpy.run_path(str(PROBE))["main"]()
+        self.assertFalse(out.getvalue() or err.getvalue(), "health probe produced output")
+        return status
+
+    def test_connection_and_protocol_errors_are_silent(self):
+        with tempfile.TemporaryDirectory() as state, patch.dict(
+            os.environ, {"PROOFMESH_STATE_DIR": state}, clear=True
+        ), patch("http.client.HTTPConnection") as connect:
+            token = Path(state) / "host.token"
+            token.write_text("fixture\n")
+            token.chmod(0o600)
+            for error in (ConnectionRefusedError, TimeoutError, http.client.BadStatusLine):
+                with self.subTest(error=error):
+                    client = connect.return_value
+                    client.reset_mock()
+                    client.getresponse.side_effect = error("synthetic-private-marker")
+                    self.assertEqual(self.run_probe(), 1)
+                    client.getresponse.assert_called_once_with()
 
     def test_authenticated_direct_request_only_accepts_200(self):
         requests = []
@@ -61,7 +85,7 @@ class HealthcheckTests(unittest.TestCase):
                         "http.client.HTTPConnection",
                         return_value=connection(*server.server_address, timeout=4),
                     ) as connect:
-                        result = runpy.run_path(str(PROBE))["main"]()
+                        result = self.run_probe()
                         connect.assert_called_once_with("127.0.0.1", 8788, timeout=4)
                         self.assertEqual(result, int(status != 200))
                         self.assertEqual(requests, [("/api/health", "Bearer fixture")])
@@ -77,7 +101,7 @@ class HealthcheckTests(unittest.TestCase):
                 if content is not None:
                     (Path(state) / "host.token").write_bytes(content)
                     (Path(state) / "host.token").chmod(0o600)
-                self.assertEqual(runpy.run_path(str(PROBE))["main"](), 1)
+                self.assertEqual(self.run_probe(), 1)
             connect.return_value.request.assert_not_called()
 
     def test_unsafe_files_fail_before_connect_without_repair(self):
@@ -100,7 +124,7 @@ class HealthcheckTests(unittest.TestCase):
                         else:
                             token.write_bytes(b"private")
                             token.chmod(0o644)
-                        self.assertEqual(runpy.run_path(str(PROBE))["main"](), 1)
+                        self.assertEqual(self.run_probe(), 1)
                         connect.assert_not_called()
                         if kind == "permissions":
                             self.assertEqual(token.stat().st_mode & 0o777, 0o644)
@@ -132,7 +156,7 @@ class HealthcheckTests(unittest.TestCase):
                     ), patch("http.client.HTTPConnection") as connect:
                         response = connect.return_value.getresponse.return_value
                         response.__enter__.return_value.status = 200
-                        result = runpy.run_path(str(PROBE))["main"]()
+                        result = self.run_probe()
                         self.assertEqual(result, 0)
                         connect.assert_called_once_with(expected[0], expected[1], timeout=4)
 
@@ -165,7 +189,7 @@ class HealthcheckTests(unittest.TestCase):
                         }),
                         clear=True,
                     ):
-                        self.assertEqual(runpy.run_path(str(PROBE))["main"](), 0)
+                        self.assertEqual(self.run_probe(), 0)
                         self.assertEqual(requests, [("/api/health", "Bearer dynamic-token")])
             finally:
                 server.shutdown()
@@ -208,7 +232,7 @@ class HealthcheckTests(unittest.TestCase):
                     }),
                     clear=True,
                 ), patch("http.client.HTTPConnection") as connect:
-                    self.assertEqual(runpy.run_path(str(PROBE))["main"](), 1)
+                    self.assertEqual(self.run_probe(), 1)
                     connect.assert_not_called()
 
 

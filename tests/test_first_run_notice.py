@@ -362,6 +362,25 @@ PYTHON
                 self.assertEqual(self.calls.read_text().splitlines(), ["migrate"])
                 self.assertFalse((state / "host.token").exists())
 
+    def test_invalid_token_is_not_echoed_by_bootstrap_or_entrypoint(self):
+        state = self.root / "state"
+        state.mkdir(mode=0o700)
+        token = state / "host.token"
+        marker = "synthetic-private-marker"
+        for index, suffix in enumerate((b" ", b"\nsecond", b"\x00", b"\xff"), 1):
+            token.write_bytes(marker.encode() + suffix)
+            token.chmod(0o600)
+            for command in ("bootstrap", "entrypoint"):
+                with self.subTest(command=command, suffix=suffix):
+                    with self.assertRaises(subprocess.CalledProcessError) as failure:
+                        if command == "bootstrap":
+                            run_bootstrap(state)
+                        else:
+                            self.run_entrypoint(self.host, state)
+                    error = failure.exception
+                    self.assertFalse(marker in error.stdout + error.stderr, "invalid token echoed")
+            self.assertEqual(self.calls.read_text().splitlines(), ["migrate"] * index)
+
     def test_invalid_wait_fails_before_migration(self):
         for wait in ("-1", "nan", "inf", "SECONDS+10"):
             with self.subTest(wait=wait), self.assertRaises(subprocess.CalledProcessError):
