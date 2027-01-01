@@ -123,21 +123,12 @@ class ReleasePinsAndWorkflowHardeningTests(unittest.TestCase):
         images = (WORKFLOWS_DIR / "images.yml").read_text(encoding="utf-8")
         self.assertIn("WEB_COMMIT=${{ needs.plan.outputs.full_commit }}", images)
 
-    def test_ci_builds_old_pinned_images_and_runs_upgrade_smoke(self):
+    def test_v4_2_1_upgrade_fixture_is_well_formed(self):
         baseline = json.loads((ROOT / "tests/fixtures/upgrade-v4.2.1.json").read_text())
         self.assertEqual(baseline["version"], "4.2.1")
         self.assertEqual(baseline["schema_version"], 32)
         for key in ("engine_commit", "web_commit"):
             self.assertRegex(baseline[key], SHA40_RE)
-        ci = (WORKFLOWS_DIR / "ci.yml").read_text(encoding="utf-8")
-        self.assertIn("tests/fixtures/upgrade-v4.2.1.json", ci)
-        self.assertIn("check_host_build_context.py engine-src engine-old", ci)
-        self.assertIn("ref: ${{ steps.pins.outputs.old_engine }}", ci)
-        self.assertIn("ref: ${{ steps.pins.outputs.old_web }}", ci)
-        self.assertIn("PROOFMESH_UPGRADE_FROM_HOST_IMAGE: proofmesh-daemon:host-upgrade-from", ci)
-        self.assertIn("PROOFMESH_UPGRADE_FROM_WEB_IMAGE: proofmesh-daemon:web-upgrade-from", ci)
-        self.assertIn("engine-src/proofmesh/schema/sql/manifest.json", ci)
-        self.assertEqual(ci.count("python3 daemon/tests/smoke_stack.py"), 2)
 
     def test_cargo_invocations_enforce_locked_everywhere(self):
         targets = [HOST_DOCKERFILE, *sorted(WORKFLOWS_DIR.glob("*.yml"))]

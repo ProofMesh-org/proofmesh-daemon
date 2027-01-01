@@ -218,7 +218,7 @@ jobs:
             --build-arg DAEMON_VERSION="$GITHUB_SHA" \
             --build-arg ENGINE_COMMIT="$(git -C engine-src rev-parse HEAD)" \
             --tag proofmesh-daemon:host-ci engine-src
-      - name: PostgreSQL 16、Host 和控制台冷启动与重建
+      - name: PostgreSQL 18、Host 和控制台冷启动与重建
         env:
           PROOFMESH_HOST_IMAGE: proofmesh-daemon:host-ci
           PROOFMESH_WEB_IMAGE: proofmesh-daemon:ci
@@ -240,7 +240,7 @@ jobs:
             --tag proofmesh-daemon:web-upgrade-from web-old
           test "$(docker run --rm --entrypoint sh proofmesh-daemon:web-upgrade-from -c 'getcap /usr/bin/caddy')" \
             = "/usr/bin/caddy cap_net_bind_service=ep"
-      - name: 保留 v4.2.1 PG16 数据卷与原令牌，升级至当前发布清单
+      - name: 保留 v4.2.1 PG16 数据卷，验收 PG16 升级、PG18 还原与 Web 回退
         env:
           PROOFMESH_HOST_IMAGE: proofmesh-daemon:host-ci
           PROOFMESH_WEB_IMAGE: proofmesh-daemon:ci

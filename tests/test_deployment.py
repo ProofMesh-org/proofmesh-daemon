@@ -19,9 +19,10 @@ REQUIRED = {
 
 @unittest.skipUnless(COMPOSE, "docker compose is required to validate the stack")
 class DeploymentTests(unittest.TestCase):
-    def render(self, values):
+    def render(self, values, pg16=False):
+        files = ["-f", "compose.yml"] + (["-f", "compose.pg16.yml"] if pg16 else [])
         return subprocess.run(
-            [*COMPOSE, "-f", "compose.yml", "--env-file", ".env.example",
+            [*COMPOSE, *files, "--env-file", ".env.example",
              "config", "--format", "json"], cwd=ROOT,
             env={**BASE_ENV, **values}, text=True, capture_output=True, timeout=20,
         )
@@ -47,9 +48,10 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(set(services), {"db", "host", "web"})
         self.assertEqual(set(model["volumes"]), {"db", "state"})
         self.assertFalse(model.get("secrets"))
+        self.assertEqual(model["volumes"]["db"]["name"], "proofmesh_db")
         self.assertNotEqual(model["volumes"]["db"]["name"], model["volumes"]["state"]["name"])
         mounts = {"host": [("volume", "state", "/state")],
-                  "db": [("volume", "db", "/var/lib/postgresql/data")], "web": []}
+                  "db": [("volume", "db", "/var/lib/postgresql")], "web": []}
         for name, svc in services.items():
             with self.subTest(service=name):
                 self.assertEqual(svc["restart"], "unless-stopped")
@@ -62,6 +64,8 @@ class DeploymentTests(unittest.TestCase):
                 self.assertEqual([(v["type"], v["source"], v["target"])
                                   for v in svc.get("volumes", [])], mounts[name])
                 self.assertFalse(any(v.get("read_only") for v in svc.get("volumes", [])))
+                if name == "db":
+                    self.assertTrue(svc["volumes"][0]["volume"]["nocopy"])
                 self.assertFalse(svc["healthcheck"].get("disable"))
                 if name != "web":
                     self.assertFalse(svc.get("ports"))
@@ -71,7 +75,7 @@ class DeploymentTests(unittest.TestCase):
                     self.assertIn("no-new-privileges:true", svc["security_opt"])
                     self.assertEqual(svc["image"], REQUIRED[f"PROOFMESH_{name.upper()}_IMAGE"])
         host, db, web = (services[name] for name in ("host", "db", "web"))
-        self.assertRegex(db["image"], r"^postgres:16@sha256:[a-f0-9]{64}$")
+        self.assertRegex(db["image"], r"^postgres:18@sha256:[a-f0-9]{64}$")
         self.assertEqual(host["depends_on"]["db"]["condition"], "service_healthy")
         self.assertIn("host", web["depends_on"])
         self.assertEqual(host["stop_grace_period"], "30s")
@@ -103,6 +107,24 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(env["PROOFMESH_DATABASE_URL"],
                          f"postgresql://{db_env['POSTGRES_USER']}:{REQUIRED['POSTGRES_PASSWORD']}"
                          f"@db:5432/{db_env['POSTGRES_DB']}")
+
+    def test_pg18_migration_volume_can_be_named(self):
+        result = self.render({**REQUIRED, "PROOFMESH_DB_VOLUME": "proofmesh_db_pg18"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        model = json.loads(result.stdout)
+        self.assertEqual(model["volumes"]["db"]["name"], "proofmesh_db_pg18")
+
+    def test_pg16_compatibility_overlay_renders_old_image_and_mount(self):
+        result = self.render(REQUIRED, pg16=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        model = json.loads(result.stdout)
+        db = model["services"]["db"]
+        self.assertRegex(db["image"], r"^postgres:16@sha256:[a-f0-9]{64}$")
+        self.assertEqual(model["volumes"]["db"]["name"], "proofmesh_db")
+        self.assertEqual(
+            [(v["type"], v["source"], v["target"]) for v in db["volumes"]],
+            [("volume", "db", "/var/lib/postgresql/data")],
+        )
 
     def test_readme_checks_both_revisions_without_printing_configuration(self):
         section = (ROOT / "README.md").read_text().split("### 镜像来源检查", 1)[1]
@@ -176,7 +198,8 @@ class DeploymentDocsTests(unittest.TestCase):
             self.assertIn(marker, upgrade)
 
     def test_links_and_shell_examples(self):
-        for doc in (ROOT / "README.md", ROOT / "docs/compose-capabilities.md"):
+        for doc in (ROOT / "README.md", ROOT / "docs/compose-capabilities.md",
+                    ROOT / "docs/postgres-18-migration.md"):
             text = doc.read_text()
             for link in re.findall(r"\]\(([^)]+)\)", text):
                 if link.startswith("https://"):
