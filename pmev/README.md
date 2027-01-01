@@ -40,3 +40,31 @@ docker compose up -d --wait --no-build pmev-shadow operator-local
 ## 隔离验收
 
 见 [PMEV Docker](../.github/workflows/ci.yml)。仅在一次性 Linux runner 上运行。上游测试工具生成签名 Init 库，真实内核挂接后向影子入口提交一条固定请求。旧 PMV 是只签失败结果的 HTTP 夹具，候选必须实际收单。站方 Worker 单独执行离线 benchmark。无外部任务、正式签发、真实 Host 回调或公网包下载验收。
+
+## 8 GiB 共机预发，仅限 Init 小样
+
+把主文件中注释的 include 换成下行，保持 prod 和默认资源不变。Compose 在同一个 include 内按顺序合并两个文件。
+
+```yaml
+include: [{path: [compose.pmev.yml, compose.pmev.small.yml]}]
+```
+
+中心 2048 MiB、影子 256 MiB、离线试算 1024 MiB，合计硬上限 3328 MiB，均禁用 swap。只配置一个环境，官方单内核、预载 Init，central.json 中该环境的 resources 使用下列值，其余校验项保留。
+
+```json
+{"workers":1,"replay_workers":1,"compiler_parallel":1,"kernel_threads":1,"kernel_memory_mb":768,"compiler_memory_mb":768}
+```
+
+先在别处构建镜像和工具链，核对目标盘空间和现役服务峰值，预留系统及数据库增长空间。按上文准备中心与旧 PMV 的配置。站方节点只做离线试算，不挂载 token。在工具链 config.json 设 slots=1、lean_threads=1、cache_max_gb=1、disk_reserve_gb=3。
+
+```bash
+docker compose config --services
+docker compose up -d --no-build --wait pmev-server
+docker compose logs pmev-server  # 确认本次启动的目标环境 central review is ready
+docker compose up -d --no-build --wait pmev-shadow
+docker compose run --rm --no-deps operator-local
+```
+
+验收时记录现役服务健康、内存、磁盘余量，查看容器 memory.peak、memory.events 和各进程 RSS。若出现 OOM、明显回收压力或现役服务退化，按上文撤回。只在旧 PMV 仍为权威时做受控双跑。该预算不覆盖 Mathlib、持续负载或正式派单。
+
+固定版 Worker 的 start 至少需要 7168 MiB 有效内存，max_memory_mb 只限制任务，不能降低启动门槛。不要在这台共机上为通过门槛放宽限额。CI 会停掉隔离中心和影子后，在断网的独立容器验证 7168 MiB 启动与正常退出。真实领单仍需资源合适的独立节点、站方身份、可信包和首次验收。

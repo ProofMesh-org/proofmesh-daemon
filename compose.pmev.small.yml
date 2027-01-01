@@ -1,0 +1,15 @@
+# Staging Init only. Merge with compose.pmev.yml inside the same include.
+services:
+  pmev-server:
+    mem_limit: 2g
+    memswap_limit: 2g
+  pmev-shadow:
+    mem_limit: 256m
+    memswap_limit: 256m
+  operator-local:
+    # The upstream daemon needs >=7168 MiB effective memory. No claims here.
+    command: ["benchmark"]
+    secrets: !reset []
+    mem_limit: 1g
+    memswap_limit: 1g
+    cpus: 1

@@ -16,9 +16,10 @@ echo "2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb  $file" |
 tar --zstd -xf "$file" -C lean --strip-components=1
 export PATH="$PWD/lean/bin:$PATH"
 (cd tools/kproof-export && lake build)
-echo 'def tiny : Nat := 2' > Tiny.lean
+echo 'theorem tiny : 1 + 1 = 2 := by rfl' > Tiny.lean
 lean -o Tiny.olean Tiny.lean
 export PMEV_TEST_LEAN="$PWD/lean"
 export PMEV_REPLAY="$PWD/tools/kproof-export/.lake/build/bin/kproof-replay"
 export PMEV_KPROOF_EXPORT="$PWD/tools/kproof-export/.lake/build/bin/kproof-export"
 CARGO_PROFILE_DEV_DEBUG=0 cargo run --locked -p pmev-server --example fixture
+"$PMEV_KPROOF_EXPORT" Tiny Tiny.olean fixture/Tiny.kproof
