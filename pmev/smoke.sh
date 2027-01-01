@@ -56,7 +56,7 @@ done
 # Check an actual exported theorem with the mounted official replay binary.
 "${dc[@]}" exec -T -u 1000:1000 pmev-server sh -ec '
     cd /etc/pmev/config
-    LEAN_PATH=$PWD/lean/lib/lean LEAN_ABORT_ON_PANIC=1 exec ./kproof-replay/kproof-replay Init
+    PATH=$PWD/lean/bin:$PATH LEAN_PATH=$PWD/lean/lib/lean LEAN_ABORT_ON_PANIC=1 exec ./kproof-replay/kproof-replay Init
 ' <<'JSON' | jq -se '.[0].ready and .[1].outcome == "accepted" and .[1].axioms == []'
 {"id":"small","kproof":"/etc/pmev/config/Tiny.kproof","roots":["tiny"]}
 JSON
@@ -67,7 +67,7 @@ JSON
 # Capture live process RSS separately from aggregate cgroup usage and file cache.
 measure() {
     local id=$1 mib=$2
-    docker top "$id" -eo comm,rss
+    docker top "$id" -eo pid,comm,rss
     docker exec "$id" sh -ec '
         cd /sys/fs/cgroup
         for f in memory.max memory.swap.max memory.current memory.peak memory.events; do
