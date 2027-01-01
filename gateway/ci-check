@@ -1,0 +1,14 @@
+#!/bin/bash
+set -eu
+test "$(hostname)" = proofmesh-staging-01
+[[ $2 =~ ^[0-9a-f]{40}$ ]]
+cd /opt/proofmesh-edge
+docker exec proofmesh-edge-public-1 nginx -t -q
+get(){ curl -qfsS --noproxy '*' --max-time 6 --resolve staging.example.invalid:443:127.0.0.1 "https://staging.example.invalid$1"; }
+case "$1" in
+ host) test "$(get /api/runtime | jq -er .commit)" = "$2";;
+ web) test "$(get /release.txt)" = "$2";;
+ verifier) test "$(curl -qsS --noproxy '*' --max-time 6 --resolve staging.example.invalid:443:127.0.0.1 -X POST -o /dev/null -w '%{http_code}' https://staging.example.invalid/v1/claim)" = 401;;
+ adapter) get /api/runtime >/dev/null;;
+ *) exit 2;;
+esac

@@ -1,0 +1,8 @@
+#!/bin/bash
+set -eu
+port=${1:-443}
+h=staging.example.invalid
+for p in / /index.html /bootstrap.js /release.txt /api/runtime /metrics /auth/github/account /install.sh /install.ps1 /client-bundle.json /client.pyz /workbench /projects /account /admin /grafana/ /_pm_obs_ingest /gemini/ /.well-known/oauth-authorization-server/gemini /.well-known/oauth-protected-resource/gemini/mcp /v1 /pmev/ /pmev/packs/pack-trust.json /pmev/packs/xupt-mathlib-0000.ltoc /pmev/healthz /v1/stats POST/mcp POST/gemini/mcp POST/v1/claim POST/pmev/edge/v2/claim; do
+ m=GET; [[ $p == POST* ]] && m=POST
+ curl -q -sS --max-time 6 --connect-to "$h:443:127.0.0.1:$port" -X "$m" -o /dev/null -w "$p %{http_code}\n" "https://$h${p#POST}"
+done

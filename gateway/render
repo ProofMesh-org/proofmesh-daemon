@@ -1,0 +1,17 @@
+#!/bin/bash
+set -eu
+cd /opt/proofmesh-edge
+umask 077
+for d in live trial;do
+ mkdir -p "$d"/public/{conf.d,sites-enabled,modules-enabled,snippets} "$d"/private/pmev
+ cd /etc/nginx
+ dest=/opt/proofmesh-edge/$d
+ cp -L --parents mime.types sites-enabled/default conf.d/*.conf snippets/{proofmesh-host.conf,proofmesh-obs.conf,pm-verifier.nginx,pmev-staging.conf,pm-gemini-staging.conf} "$dest/public/"
+ sed 's/^user www-data;/user nginx;/' nginx.conf > "$dest/public/nginx.conf"
+ sed 's/^user www-data;/user nginx;/' pmev/private.conf > "$dest/private/nginx.conf"
+ cp pmev/old-l1.nginx.conf "$dest/private/pmev/"
+ touch "$dest/private/pmev/l1.crt" "$dest/private/pmev/l1.key"
+ cd /opt/proofmesh-edge
+done
+sed -i -e 's/listen 80 /listen 127.0.0.1:18080 /' -e 's/listen 80;/listen 127.0.0.1:18080;/' -e 's/listen \[::\]:80/listen [::1]:18080/' -e 's/listen 443 ssl/listen 127.0.0.1:18443 ssl/' trial/public/{sites-enabled/default,conf.d/proofmesh-web.conf}
+sed -i 's/172.30.87.1:18791/127.0.0.1:18793/' trial/private/pmev/old-l1.nginx.conf

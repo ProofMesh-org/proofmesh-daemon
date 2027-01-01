@@ -1,0 +1,45 @@
+name: proofmesh-edge
+x-base: &base
+  image: nginx@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+  pull_policy: never
+  network_mode: host
+  entrypoint: ["nginx"]
+  command: ["-g","daemon off;"]
+  read_only: true
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: [/run, /var/cache/nginx, /tmp]
+  stop_signal: SIGQUIT
+  stop_grace_period: 30s
+  logging:
+    driver: local
+    options: {max-size: 10m, max-file: "3"}
+services:
+  public:
+    <<: *base
+    restart: unless-stopped
+    volumes:
+      - ./${EDGE_CONFIG:-live}/public:/etc/nginx:ro
+      - /etc/letsencrypt/live/staging.example.invalid:/etc/letsencrypt/live/staging.example.invalid:ro
+      - /etc/letsencrypt/archive/staging.example.invalid:/etc/letsencrypt/archive/staging.example.invalid:ro
+      - /var/www/html:/var/www/html:ro
+      - /etc/proofmesh-obs/ch-tls/ca.crt:/etc/proofmesh-obs/ch-tls/ca.crt:ro
+      - /var/lib/pmev-staging-public-v1:/var/lib/pmev-staging-public-v1:ro
+      - /opt/pmev-staging/narrow-cdc214af/export/kproof-export:/opt/pmev-staging/narrow-cdc214af/export/kproof-export:ro
+    healthcheck:
+      test: ["CMD","curl","-fsS","--max-time","4","--resolve","staging.example.invalid:${EDGE_PORT:-443}:127.0.0.1","https://staging.example.invalid:${EDGE_PORT:-443}/api/runtime","-o","/dev/null"]
+      interval: 20s
+      timeout: 6s
+      start_period: 5s
+      retries: 3
+  private:
+    <<: *base
+    profiles: [l1]
+    volumes:
+      - ./${EDGE_CONFIG:-live}/private:/etc/nginx:ro
+      - /etc/nginx/pmev/l1.crt:/etc/nginx/pmev/l1.crt:ro
+      - /etc/nginx/pmev/l1.key:/etc/nginx/pmev/l1.key:ro
+    healthcheck:
+      test: ["CMD","nginx","-t","-q"]
+      interval: 30s
+      timeout: 4s
+      retries: 3

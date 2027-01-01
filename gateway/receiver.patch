@@ -1,0 +1,10 @@
+--- a/receive.py
++++ b/receive.py
+@@ -114,6 +114,7 @@
+     up = [*COMPOSE, "up", "-d", "--no-deps", "--wait", "--wait-timeout", "100", service]
+     try:
+         run(*up, env=env)
++        run("/opt/proofmesh-edge/ci-check", service, sha)
+         if service == "web":
+             version = subprocess.check_output(["curl", "-fsS", "--max-time", "5", "http://127.0.0.1:18780/release.txt"])
+             if version.strip().decode() != sha:

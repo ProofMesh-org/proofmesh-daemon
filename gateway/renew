@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+cd /opt/proofmesh-edge
+docker compose exec -T public nginx -t
+docker compose exec -T public nginx -s reload

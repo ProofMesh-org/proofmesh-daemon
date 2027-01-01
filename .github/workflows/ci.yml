@@ -19,6 +19,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: gateway/check
       - name: 忽略本地引导文件和旧版 verifier 凭据
         run: |
           for path in verifier.token legacy/verifier.token state/host.token state/.host.token.tmp state/.host.token.example.tmp; do
