@@ -1,0 +1,23 @@
+# Only the namespace owner joins the bridge. Shadow and operator-local share it.
+services:
+  pmev-server:
+    networks:
+      pmev-l1:
+        ipv4_address: 172.30.87.2
+  pmev-shadow:
+    environment:
+      SSL_CERT_FILE: /etc/pmev/old-l1-ca.pem
+    volumes:
+      - type: bind
+        source: ${PMEV_DIR:-./.env.pmev}/old-l1-ca.pem
+        target: /etc/pmev/old-l1-ca.pem
+        read_only: true
+        bind: {create_host_path: false}
+
+networks:
+  pmev-l1:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.87.0/29
+          gateway: 172.30.87.1

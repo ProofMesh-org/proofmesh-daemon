@@ -276,3 +276,62 @@ jobs:
           # Ephemeral runner only. Use the pinned upstream sandbox policy.
           sudo apparmor_parser -r "$PMEV_SOURCE/deploy/docker/pmev-worker.apparmor"
           bash pmev/smoke.sh "$RUNNER_TEMP/sample"
+      - name: Save, remove, and reload the tested PMEV images
+        shell: bash
+        working-directory: daemon
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PMEV_REVISION: 97289e40be681a65684522691770319feed0cd66
+          PMEV_SERVER_IMAGE: proofmesh-daemon:pmev-server-97289e40be681a65684522691770319feed0cd66
+          PMEV_WORKER_IMAGE: proofmesh-local/pmev-worker:97289e40be681a65684522691770319feed0cd66
+        run: |
+          set -euo pipefail
+          artifact_dir="$RUNNER_TEMP/pmev-image-artifact"
+          mkdir -p -- "$artifact_dir"
+
+          daemon_commit="$(git rev-parse HEAD)"
+          server_id="$(docker image inspect --format '{{.Id}}' "$PMEV_SERVER_IMAGE")"
+          worker_id="$(docker image inspect --format '{{.Id}}' "$PMEV_WORKER_IMAGE")"
+          [[ "$daemon_commit" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$server_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$worker_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$server_id" != "$worker_id" ]]
+
+          docker save "$PMEV_SERVER_IMAGE" "$PMEV_WORKER_IMAGE" | gzip -1 > "$artifact_dir/pmev-images.tar.gz"
+          jq -n \
+            --arg daemon_commit "$SOURCE_SHA" --arg checkout "$daemon_commit" \
+            --arg upstream_commit "$PMEV_REVISION" \
+            --arg platform linux/amd64 \
+            --arg server_image "$PMEV_SERVER_IMAGE" \
+            --arg server_image_id "$server_id" \
+            --arg worker_image "$PMEV_WORKER_IMAGE" \
+            --arg worker_image_id "$worker_id" \
+            '{daemon_commit:$daemon_commit,tested_checkout:$checkout,upstream_commit:$upstream_commit,platform:$platform,images:[{tag:$server_image,id:$server_image_id},{tag:$worker_image,id:$worker_image_id}]}' \
+            > "$artifact_dir/manifest.json"
+
+          docker image rm "$PMEV_SERVER_IMAGE" "$PMEV_WORKER_IMAGE"
+          for image in "$PMEV_SERVER_IMAGE" "$PMEV_WORKER_IMAGE"; do
+            if docker image inspect "$image" >/dev/null 2>&1; then
+              echo "Test image tag still exists after removal: $image" >&2
+              exit 1
+            fi
+          done
+
+          gzip -dc "$artifact_dir/pmev-images.tar.gz" | docker load
+          test "$(docker image inspect --format '{{.Id}}' "$PMEV_SERVER_IMAGE")" = "$server_id"
+          test "$(docker image inspect --format '{{.Id}}' "$PMEV_WORKER_IMAGE")" = "$worker_id"
+
+          (
+            cd "$artifact_dir"
+            sha256sum pmev-images.tar.gz manifest.json | tee SHA256SUMS
+            cat manifest.json
+            sha256sum --check SHA256SUMS
+          )
+      - name: Upload PMEV Docker image artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pmev-docker-images-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pmev-image-artifact/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
