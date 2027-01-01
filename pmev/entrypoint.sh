@@ -35,6 +35,7 @@ if [ "$1" = pmev-server ]; then
     mkdir "$cg/server"
     echo "$$" > "$cg/server/cgroup.procs"
     echo '+memory +pids' > "$cg/cgroup.subtree_control"
-    chown 1000:1000 "$cg/server" "$cg/server/cgroup.procs" "$cg/server/cgroup.threads" "$cg/server/cgroup.subtree_control"
+    # With umask 077 and no DAC override, transfer the directory last.
+    chown 1000:1000 "$cg/server/cgroup.procs" "$cg/server/cgroup.threads" "$cg/server/cgroup.subtree_control" "$cg/server"
 fi
 exec setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs -- "$@"

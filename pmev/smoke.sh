@@ -45,6 +45,7 @@ dc=(docker compose --env-file /dev/null -p "pmev-test-$$" -f "$sample/compose.ym
 trap '"${dc[@]}" logs --no-color; "${dc[@]}" down -v' EXIT
 "${dc[@]}" up -d --wait --wait-timeout 180 pmev-server primary pmev-shadow
 for attempt in {1..90}; do
+    if "${dc[@]}" logs --no-color pmev-server 2>&1 | grep -F "no central review;"; then exit 1; fi
     "${dc[@]}" logs --no-color pmev-server 2>&1 | grep -F "central review is ready" && break
     sleep 2
 done
