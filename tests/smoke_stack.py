@@ -200,6 +200,8 @@ def check_containers(compose, env, project, token):
             require(not any(re.match(r"(PROOFMESH_RUST_HOST_TOKEN|PROOFMESH_TOKEN|"
                                      r"PM_VERIFY_WORKER_TOKEN(_FILE)?|PM_DRAFT_PAT)=", item)
                             for item in config["Env"]), f"{service} unexpected credential variable")
+            require(not any(m.get("Name") == project + "_artifacts" or m["Destination"] == "/artifacts"
+                            for m in mounts), f"{service} mounted retired artifacts")
             state = [m for m in mounts if m.get("Name") == project + "_state"
                      or m["Destination"] == "/state"]
             if service == "host":

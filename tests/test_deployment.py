@@ -17,6 +17,21 @@ REQUIRED = {
 }
 
 
+def duration_seconds(value):
+    """Normalize Dockerfile/Compose durations such as ``60s`` and ``1m0s``."""
+    if isinstance(value, (int, float)):
+        # Older Compose JSON encodes durations as nanoseconds.
+        return float(value) / 1_000_000_000
+    units = {
+        "ns": 1e-9, "us": 1e-6, "µs": 1e-6, "ms": 1e-3,
+        "s": 1.0, "m": 60.0, "h": 3600.0,
+    }
+    matches = re.findall(r"([0-9]+(?:\.[0-9]+)?)(ns|us|µs|ms|s|m|h)", str(value))
+    if not matches or "".join(number + unit for number, unit in matches) != str(value):
+        raise AssertionError(f"unrecognized duration: {value!r}")
+    return sum(float(number) * units[unit] for number, unit in matches)
+
+
 @unittest.skipUnless(COMPOSE, "docker compose is required to validate the stack")
 class DeploymentTests(unittest.TestCase):
     def render(self, values):
@@ -103,6 +118,28 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(env["PROOFMESH_DATABASE_URL"],
                          f"postgresql://{db_env['POSTGRES_USER']}:{REQUIRED['POSTGRES_PASSWORD']}"
                          f"@db:5432/{db_env['POSTGRES_DB']}")
+
+    def test_image_healthchecks_match_compose(self):
+        result = self.render(REQUIRED)
+        self.assertEqual(result.returncode, 0)
+        services = json.loads(result.stdout)["services"]
+        for name in ("host", "web"):
+            with self.subTest(service=name):
+                probe = services[name]["healthcheck"]
+                source = (ROOT / name / "Dockerfile").read_text().replace("\\\n", " ")
+                checks = re.findall(r"^HEALTHCHECK\s+(.+)$", source, re.MULTILINE)
+                self.assertEqual(len(checks), 1)
+                flags, command = re.split(r"\s+CMD\s+", checks[0], maxsplit=1)
+                options = dict(flag.split("=", 1) for flag in shlex.split(flags))
+                self.assertEqual(int(options["--retries"]), probe["retries"])
+                for key in ("interval", "timeout", "start_period"):
+                    flag = "--" + key.replace("_", "-")
+                    self.assertEqual(duration_seconds(options[flag]), duration_seconds(probe[key]), key)
+                if name == "host":
+                    self.assertEqual(["CMD", *json.loads(command)], probe["test"])
+                else:
+                    self.assertEqual(shlex.split(command),
+                                     probe["test"][1:] + [">/dev/null", "||", "exit", "1"])
 
     def test_readme_checks_both_revisions_without_printing_configuration(self):
         section = (ROOT / "README.md").read_text().split("### 镜像来源检查", 1)[1]

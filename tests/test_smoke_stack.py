@@ -77,6 +77,11 @@ class SmokeGuardTests(unittest.TestCase):
             args = self.compose, {}, "test", self.token
             smoke.check_containers(*args)
             for name in self.mounts:
+                for mount in ({"Name": "test_artifacts", "Destination": "/elsewhere"},
+                              {"Destination": "/artifacts"}):
+                    self.mounts[name].append(mount)
+                    self.reject(smoke.check_containers, *args)
+                    self.mounts[name].pop()
                 self.environment[name].append("OTHER=" + self.token.decode())
                 self.reject(smoke.check_containers, *args)
                 self.environment[name].clear()
