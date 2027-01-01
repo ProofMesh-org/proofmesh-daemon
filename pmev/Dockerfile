@@ -9,7 +9,7 @@ ARG PMEV_REVISION=97289e40be681a65684522691770319feed0cd66
 RUN test "$(cat UPSTREAM_REVISION)" = "$PMEV_REVISION"
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    cargo build --locked --release -p pmev-server --bin pmev-server --bin pmev-shadow && \
+    cargo build --locked --release -p pmev-server --features reqwest/rustls-tls-native-roots --bin pmev-server --bin pmev-shadow && \
     strip target/release/pmev-server target/release/pmev-shadow
 
 FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS runtime

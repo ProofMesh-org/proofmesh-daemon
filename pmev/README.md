@@ -68,3 +68,40 @@ docker compose run --rm --no-deps operator-local
 验收时记录现役服务健康、内存、磁盘余量，查看容器 memory.peak、memory.events 和各进程 RSS。若出现 OOM、明显回收压力或现役服务退化，按上文撤回。只在旧 PMV 仍为权威时做受控双跑。该预算不覆盖 Mathlib、持续负载或正式派单。
 
 固定版 Worker 的 start 至少需要 7168 MiB 有效内存，max_memory_mb 只限制任务，不能降低启动门槛。不要在这台共机上为通过门槛放宽限额。CI 会停掉隔离中心和影子后，在断网的独立容器验证 7168 MiB 启动与正常退出。真实领单仍需资源合适的独立节点、站方身份、可信包和首次验收。
+
+## Staging 私有旧 PMV 入口
+
+旧 PMV 继续监听宿主 127.0.0.1:8791，保留公网 Nginx、Host 和旧矿机的原路由。检查宿主路由、网桥和监听端口，确认 172.30.87.0/29、18791 无冲突。小机部署将主文件的 include 换成这一行：
+
+```yaml
+include: [{path: [compose.pmev.yml, compose.pmev.small.yml, compose.pmev.private.yml]}]
+```
+
+- 仅 pmev-server 加入专用桥，固定 172.30.87.2。relay 和试算容器沿用 `network_mode: service:pmev-server`，不另设 networks、extra_hosts 或 DNS。原 default 网桥不接入。Host 与签名包仍用原 HTTPS 域名，保留正常出站解析。私有桥上的 18781 只供受控联调，不改 Host 上游。
+- 由站方为网关 IP 单独签发 TLS 服务端证书，SAN 必须含 `IP:172.30.87.1`，用途 serverAuth。宿主 Nginx 使用 `/etc/nginx/pmev/l1.crt`（证书链）和 `l1.key`（私钥）。签发私钥不放在部署目录。只把专用 CA 的 PEM 公钥证书放到 `$PMEV_DIR/old-l1-ca.pem`，仅 relay 挂载。shadow.env 设置 `PM_SHADOW_L1_PRIMARY_URL=https://172.30.87.1:18791`，沿用旧提交令牌与旧回执密钥。不要用公网域名证书代替 IP 证书。
+- 用已验证镜像执行 `docker compose config --services` 和 `docker compose up -d --no-build --wait pmev-server`。先确认本轮挂接，在宿主用 `ip addr` 确认网关已存在。将 [独立 listener](old-l1.nginx.conf) 加入 Nginx 的 http 配置，核对没有其它地址的 18791 监听，执行 `nginx -t` 后再平滑重载。用 `ss -ltn` 确认只绑定 172.30.87.1:18791，宿主防火墙应仅允许该桥上 .2 来访，公网不放行。重启时须确保 Docker 网桥先于此 listener 就绪。
+- 启动 `docker compose up -d --no-build --wait pmev-shadow`，执行下列检查。应先得到旧 PMV 健康响应，再得到 401。另确认原站点、签名包与所有现役容器健康。经单独授权再对隔离样例检查唯一旧回执，不自动接管流量。
+
+```bash
+docker compose exec -T pmev-shadow curl -fsS --cacert /etc/pmev/old-l1-ca.pem https://172.30.87.1:18791/healthz
+docker compose exec -T pmev-shadow curl -sS -o /dev/null -w '%{http_code}\n' --cacert /etc/pmev/old-l1-ca.pem -X POST https://172.30.87.1:18791/v1/status
+```
+
+撤回时先停影子，移除私有 listener 并测试重载，再停中心。不要对原项目执行 down。若网段冲突，须同步更改网关、静态 IP、证书 SAN、Nginx 绑定与来源、旧端 URL，并重新验证。
+
+## 导入已验收镜像
+
+选择对应提交且 CI 全绿的 Daemon CI 运行，下载 `pmev-docker-images-<run_id>-<attempt>`（保留 7 天）。仅含 linux/amd64 服务端和站方 Worker 两个镜像、版本清单与校验值，不是生产发布。对照作业日志的 SHA256 和 manifest.json 中的 Daemon 提交、测试 checkout、上游版本及镜像 ID。仅在确认没有同名待保留镜像后导入。不要在小机执行前文的本地构建步骤。
+
+```bash
+# 在已解压的 artifact 目录执行
+set -euo pipefail
+sha256sum -c SHA256SUMS
+cat manifest.json
+docker load -i pmev-images.tar.gz
+while read -r tag id; do
+  test "$(docker image inspect -f '{{.Id}}' "$tag")" = "$id"
+done < <(jq -r '.images[] | [.tag,.id] | @tsv' manifest.json)
+```
+
+镜像不含工具链、站方密钥和状态。仍需同版上游 deploy/docker 的 seccomp 与 AppArmor 文件，按上文设置 PMEV_SOURCE。部署只用 `--no-build`，不要在验收后再重新构建同名镜像。
