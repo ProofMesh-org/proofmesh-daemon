@@ -1,0 +1,16 @@
+#!/bin/bash
+# Materialize only allowlisted files in a NEW directory. Never change running services.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+domain=${1:?staging FQDN}
+bridge=${2:?Docker bridge}
+dest=${3:?new absolute directory}
+[[ $domain =~ ^([a-z0-9][a-z0-9-]*\.)+[a-z]{2,}$ ]]
+[[ $bridge =~ ^br-[0-9a-f]{12}$ ]]
+[[ $dest =~ ^/[a-zA-Z0-9_./-]+$ ]]
+mkdir -m 700 -- "$dest"
+for f in compose.yaml render routes renew private-override.conf ci-check receiver.patch rollback.sh filter.nft pmev-private-l1.service private.conf; do
+  sed -e "s/staging\.example\.invalid/$domain/g" -e "s/br-000000000000/$bridge/g" "$f" > "$dest/$f"
+done
+chmod 700 "$dest"/{render,routes,renew,ci-check,rollback.sh}

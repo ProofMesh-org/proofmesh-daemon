@@ -1,0 +1,15 @@
+[Unit]
+Description=PMEV staging private L1 TLS
+After=docker.service network-online.target nftables.service
+Wants=docker.service
+[Service]
+Type=simple
+ExecStartPre=/bin/sh -ec 'ip -4 addr show dev br-000000000000 | grep -Fq "172.30.87.1/29 "'
+ExecStartPre=/usr/sbin/nginx -t -c /etc/nginx/pmev/private.conf
+ExecStartPre=/usr/sbin/nft -f /etc/nginx/pmev/filter.nft
+ExecStart=/usr/sbin/nginx -c /etc/nginx/pmev/private.conf -g "daemon off;"
+ExecStopPost=-/usr/sbin/nft delete table inet pmev_l1
+Restart=on-failure
+RestartSec=30s
+[Install]
+WantedBy=multi-user.target

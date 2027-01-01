@@ -1,0 +1,7 @@
+table inet pmev_l1 {
+ chain input {
+  type filter hook input priority -10; policy accept;
+  ip daddr 172.30.87.1 tcp dport 18791 iifname != "br-000000000000" drop
+  ip daddr 172.30.87.1 tcp dport 18791 ip saddr != 172.30.87.2 drop
+ }
+}

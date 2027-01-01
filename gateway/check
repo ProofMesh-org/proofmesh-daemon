@@ -1,0 +1,16 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+for f in check prepare routes render renew ci-check rollback.sh; do bash -n "$f"; done
+sh -n renew
+./prepare edge.example.org br-0123456789ab "$tmp/edge"
+if ./prepare 'bad/host' br-0123456789ab "$tmp/rejected"; then exit 1; fi
+cd "$tmp/edge"
+test -x ci-check
+grep -Fq br-0123456789ab filter.nft
+grep -Fq edge.example.org compose.yaml
+docker compose --profile l1 config --quiet
+EDGE_CONFIG=trial EDGE_PORT=18443 docker compose -p edge-check --profile l1 config --quiet
+grep -Fq '+        run("/opt/proofmesh-edge/ci-check", service, sha)' receiver.patch
