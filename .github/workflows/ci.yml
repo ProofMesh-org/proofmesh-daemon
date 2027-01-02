@@ -379,3 +379,42 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
+
+  pmev-import:
+    name: PMEV clean image import
+    needs: pmev
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.pmev.outputs.artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/pmev-release
+      - name: Load both images on a fresh runner using the host receiver's importer
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B - "$RUNNER_TEMP/pmev-release" <<'PY'
+          import os, subprocess, sys
+          from pathlib import Path
+          from pmev.pin import read_pin
+          from pmev.staging import package, runtime
+
+          folder = Path(sys.argv[1])
+          release = package.verify(folder)
+          if (release["tested_checkout"] != os.environ["GITHUB_SHA"]
+                  or release["upstream_commit"] != read_pin()
+                  or release["run_id"] != os.environ["GITHUB_RUN_ID"]
+                  or release["run_attempt"] != os.environ["GITHUB_RUN_ATTEMPT"]):
+              sys.exit("Wrong PMEV artifact")
+          for image in release["images"]:
+              if subprocess.check_output(["docker", "image", "ls", "-q", image["tag"]]).strip():
+                  sys.exit("PMEV image already present")
+          runtime.load_images(folder, release, {"PATH": os.environ["PATH"]})
+          print("Verified both PMEV images on a clean runner", [item["id"] for item in release["images"]])
+          PY

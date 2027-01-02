@@ -501,7 +501,7 @@ class SendTests(unittest.TestCase):
         path.write_bytes(b"synthetic archive payload")
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         data = json.dumps({
-            "schema_version": 1, "daemon_commit": self.sha, "tested_checkout": self.sha,
+            "schema_version": 1, "source": "dev-push", "daemon_commit": self.sha, "tested_checkout": self.sha,
             "upstream_commit": revision, "platform": "linux/amd64", "images": images,
             "run_id": "42", "run_number": "3", "run_attempt": "1",
             "runtime_digest": "1" * 64, "compatibility_digest": "2" * 64,

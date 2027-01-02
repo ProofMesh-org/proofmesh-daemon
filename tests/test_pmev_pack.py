@@ -18,7 +18,7 @@ from pmev.staging import package
 def manifest_fixture(**changes) -> dict:
     """Build a PR manifest independently of the production tag formatter."""
     manifest = {
-        "schema_version": 1,
+        "schema_version": 1, "source": "ci-only",
         "daemon_commit": "a" * 40,
         "tested_checkout": "b" * 40,
         "upstream_commit": "c" * 40,
@@ -51,7 +51,7 @@ class ManifestTests(unittest.TestCase):
     def test_json_and_exact_fields(self):
         manifest = manifest_fixture()
         raw = json.dumps(manifest).encode()
-        for bad in (b"\xff", raw[:-1], b'{"schema_version": 1,' + raw[1:],
+        for bad in (b"\xff", raw[:-1], b'{"schema_version": 1, "source": "ci-only",' + raw[1:],
                     raw.replace(b'"tag":', b'"tag": "old", "tag":', 1)):
             with self.subTest(prefix=bad[:32]), self.assertRaises(ValueError):
                 package.parse_manifest(bad)
@@ -64,6 +64,7 @@ class ManifestTests(unittest.TestCase):
     def test_field_formats_even_when_tags_agree(self):
         cases = {
             ("schema_version",): (True, 1.0, "1", 2),
+            ("source",): (None, True, "other", "dev-push"),
             ("platform",): (None, "linux/arm64", "linux/amd64\n"),
             ("daemon_commit", "tested_checkout", "upstream_commit"):
                 (None, "A" * 40, "a" * 39, "g" * 40, "a" * 40 + "\n"),
@@ -219,7 +220,7 @@ class PackageTests(unittest.TestCase):
     def test_create_pr_artifact(self):
         self.assertEqual(package.verify(self.directory), self.manifest)
         self.assertEqual(self.manifest, {
-            "schema_version": 1, "platform": "linux/amd64",
+            "schema_version": 1, "source": "ci-only", "platform": "linux/amd64",
             "daemon_commit": "c" * 40, "tested_checkout": "b" * 40, "upstream_commit": "a" * 40,
             "run_id": "42", "run_number": "99", "run_attempt": "1",
             "images": self.images,
@@ -239,6 +240,19 @@ class PackageTests(unittest.TestCase):
         (stage / self.archive.name).write_bytes(self.archive.read_bytes())
         os.environ.update(GITHUB_EVENT_NAME="push", SOURCE_SHA=os.environ["GITHUB_SHA"])
         self.assertEqual(package.create(stage), {**self.manifest, "daemon_commit": "b" * 40})
+
+    def test_only_official_protected_dev_push_is_eligible(self):
+        official = dict(GITHUB_EVENT_NAME="push", SOURCE_SHA=os.environ["GITHUB_SHA"],
+                        GITHUB_REPOSITORY="ProofMesh-org/proofmesh-daemon",
+                        GITHUB_REF="refs/heads/dev", GITHUB_REF_PROTECTED="true")
+        for n, change in enumerate(({}, {"GITHUB_REF": "refs/heads/main"},
+                                    {"GITHUB_REF_PROTECTED": "false"}, {"GITHUB_EVENT_NAME": "pull_request"},
+                                    {"GITHUB_REPOSITORY": "fork/proofmesh-daemon"})):
+            stage = self.directory.with_name(f"job-{n}")
+            stage.mkdir()
+            (stage / self.archive.name).write_bytes(self.archive.read_bytes())
+            with patch.dict(os.environ, official | change):
+                self.assertEqual(package.create(stage)["source"], "ci-only" if change else "dev-push")
 
     def test_reject_changed_checkout_or_attempt(self):
         stage = self.directory.with_name("invalid")

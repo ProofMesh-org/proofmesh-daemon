@@ -80,7 +80,8 @@ def unpack(stream, command: str, dest: Path) -> dict:
             names.add(name)
         require(size - data.tell() == 1024 and not any(data.read()), "invalid trailer")
     manifest = package.verify(dest)
-    require(manifest["daemon_commit"] == manifest["tested_checkout"] == sha
+    require(manifest["source"] == "dev-push"
+            and manifest["daemon_commit"] == manifest["tested_checkout"] == sha
             and manifest["run_id"] == run and manifest["run_number"] == number
             and manifest["run_attempt"] == attempt == "1", "release identity mismatch")
     return manifest
@@ -94,6 +95,8 @@ def site_settings(site: Path, *, automatic: bool) -> dict:
             "wrong host")
     require(not automatic or config["enabled"] is True, "automatic Docker releases disabled")
     require(re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", config["project"]), "invalid project")
+    label = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
+    require(re.fullmatch(rf"{label}(?:\.{label})+", config["site_host"]), "invalid staging DNS name")
     for key in ("pmev_dir", "policy_root"):
         path = Path(config[key])
         require(path.is_absolute() and path.is_dir(), "missing site directory")
@@ -113,15 +116,44 @@ def interrupted(_sig, _frame):
     raise TimeoutError("receive timeout")
 
 
-class Incoming(runtime.Stack):
-    """Only import images for an eligible transaction under both host locks."""
+def guard_site(config, env):
+    """Probe the local site's existing TLS virtual host without public DNS or credentials."""
+    domain = config["site_host"]
+    def fetch(path, *options):
+        return runtime._run([
+            "curl", "--disable", "--silent", "--noproxy", "*", "--proto", "=https",
+            "--resolve", f"{domain}:443:127.0.0.1", "--max-time", "5", "--max-filesize", "262144",
+            "--write-out", "\n%{http_code}", *options, f"https://{domain}{path}",
+        ], env, timeout=7).rpartition("\n")
 
-    def __init__(self, dc, env, folder):
+    web, _, web_status = fetch("/release.txt")
+    host, _, host_status = fetch("/api/runtime")
+    # Anonymous requests must be rejected before any work can be assigned.
+    _, _, pmv_status = fetch("/v1/claim", "--request", "POST", "--output", "/dev/null")
+    require((web_status, host_status, pmv_status) == ("200", "200", "401"), "site not ready")
+    versions = web.strip(), json.loads(host)["commit"]
+    require(all(re.fullmatch("[0-9a-f]{40}", rev) for rev in versions), "site version unavailable")
+    return versions
+
+
+class SiteStack(runtime.Stack):
+    """Use only the operator's local controls. Check the existing site before and after."""
+
+    def __init__(self, dc, env, config, folder=None):
         super().__init__(dc, env)
+        self.config = config
         self.folder = folder
+        self.versions = None
+
+    def verify(self, manifest):
+        super().verify(manifest)
+        versions = guard_site(self.config, self.env)
+        require(self.versions in (None, versions), "unrelated service changed during release")
+        self.versions = versions
 
     def preflight(self, current, candidate):
-        runtime.load_images(self.folder, candidate, self.env)
+        if self.folder is not None:
+            runtime.load_images(self.folder, candidate, self.env)
         super().preflight(current, candidate)
 
 
@@ -133,12 +165,12 @@ def run(args):
     dc = ["docker", "compose", "--env-file", "/dev/null", "-p", config["project"]]
     for layer in ("compose.pmev.yml", "compose.pmev.small.yml", "compose.pmev.private.yml"):
         dc.extend(["-f", str(ROOT / layer)])
-    stack = runtime.Stack(dc, env)
+    stack = SiteStack(dc, env, config)
     with tempfile.TemporaryDirectory(dir=STATE) as temp:
         if args.adopt:
             folder = args.adopt.resolve(strict=True)
             manifest = package.verify(folder)
-            require(manifest["daemon_commit"] == manifest["tested_checkout"], "not a dev checkout")
+            require(manifest["source"] == "dev-push", "not a protected dev build")
         elif not args.recover:
             folder = Path(temp)
             signal.signal(signal.SIGALRM, interrupted)
@@ -160,8 +192,9 @@ def run(args):
             require(manifest["runtime_digest"] == approved,
                     "installed Compose or policy differs from the tested version")
             if args.adopt:
+                stack.preflight(manifest, manifest)
                 return transaction.adopt(STATE, manifest, stack)
-            return transaction.deploy(STATE, manifest, Incoming(dc, env, folder))
+            return transaction.deploy(STATE, manifest, SiteStack(dc, env, config, folder))
 
 
 def main():

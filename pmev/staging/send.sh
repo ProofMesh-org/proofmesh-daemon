@@ -27,6 +27,7 @@ try:
     sha = env["GITHUB_SHA"]
     manifest = verify(Path(sys.argv[1]))
     expected = {
+        "source": "dev-push",
         "daemon_commit": sha,
         "tested_checkout": sha,
         "upstream_commit": read_pin(),

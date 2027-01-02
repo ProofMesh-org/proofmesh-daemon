@@ -303,8 +303,16 @@ def exercise(transaction, state, stack, releases, observe):
         verify(manifest)
         if manifest == failed:
             observe("candidate", failed)
-            verified.append(failed)
-            raise RuntimeError("intentional fault after the verified candidate switch")
+            # The observer stops only this project's candidate relay. The real
+            # readiness check must now reject it, or the drill fails.
+            try:
+                verify(manifest)
+            except RuntimeError as exc:
+                if str(exc) == "PMEV container unhealthy":
+                    verified.append(failed)
+                    print("Readiness rejected the stopped relay. Expecting rollback.", flush=True)
+                raise
+            raise AssertionError("readiness accepted the stopped relay")
         verified.append(manifest)
 
     with patch.object(stack, "verify", inject):
@@ -373,6 +381,13 @@ def main(argv):
             previous = inspect_stage(project, manifest, docker, previous)
             volume_markers(docker, previous.containers, project, phase)
             print(f"{phase} verified both services, private bridge and volumes {previous.images}", flush=True)
+            if phase == "candidate":
+                relay = previous.containers["pmev-shadow"]
+                docker("container", "stop", "--timeout", "20", relay)
+                status = docker("container", "inspect", "--format", "{{.State.Status}}", relay)
+                if status != "exited":
+                    raise RuntimeError("failed to stop the rehearsal relay")
+                print("Stopped the candidate relay in the disposable project.", flush=True)
 
         exercise(transaction, state, stack, (old, failed, retry), observe)
     print("PMEV rollback and subsequent upgrade verified on a synthetic baseline")

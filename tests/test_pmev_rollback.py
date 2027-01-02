@@ -14,7 +14,7 @@ def manifest(n):
     daemon, upstream = f"{2*n:040x}", f"{2*n+1:040x}"
     suffix = f"{upstream}-r{n}-1"
     return {
-        "schema_version": 1,
+        "schema_version": 1, "source": "dev-push",
         "daemon_commit": daemon,
         "tested_checkout": daemon,
         "upstream_commit": upstream,

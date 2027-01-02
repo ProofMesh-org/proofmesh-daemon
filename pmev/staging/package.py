@@ -96,7 +96,7 @@ def validate_manifest(manifest: dict) -> None:
         r"[1-9][0-9]{0,18}": ("run_id", "run_number", "run_attempt"),
         r"[0-9a-f]{64}": ("runtime_digest", "compatibility_digest", "archive_sha256"),
     }
-    fields = {"schema_version", "platform", "images"}.union(*formats.values())
+    fields = {"schema_version", "platform", "images", "source"}.union(*formats.values())
     if not isinstance(manifest, dict) or manifest.keys() != fields:
         raise ValueError("invalid PMEV manifest fields")
     if type(manifest["schema_version"]) is not int or manifest["schema_version"] != 1:
@@ -108,6 +108,11 @@ def validate_manifest(manifest: dict) -> None:
             value = manifest[name]
             if not isinstance(value, str) or not re.fullmatch(pattern, value):
                 raise ValueError(f"invalid PMEV manifest field {name}")
+
+    if manifest["source"] not in ("ci-only", "dev-push"):
+        raise ValueError("invalid PMEV build source")
+    if manifest["source"] == "dev-push" and manifest["daemon_commit"] != manifest["tested_checkout"]:
+        raise ValueError("dev push and checkout differ")
 
     suffix = f"{manifest['upstream_commit']}-r{manifest['run_id']}-{manifest['run_attempt']}"
     tags = (f"proofmesh-daemon:pmev-server-{suffix}", f"proofmesh-local/pmev-worker:{suffix}")
@@ -189,8 +194,15 @@ def create(directory: Path) -> dict:
         raise ValueError("PMEV checkout differs from CI")
     if env["GITHUB_EVENT_NAME"] != "pull_request" and env["SOURCE_SHA"] != env["TESTED_CHECKOUT"]:
         raise ValueError("PMEV push source and checkout differ")
+    dev_push = (
+        env["GITHUB_EVENT_NAME"] == "push"
+        and env.get("GITHUB_REPOSITORY") == "ProofMesh-org/proofmesh-daemon"
+        and env.get("GITHUB_REF") == "refs/heads/dev"
+        and env.get("GITHUB_REF_PROTECTED") == "true"
+    )
     manifest = {
         "schema_version": 1,
+        "source": "dev-push" if dev_push else "ci-only",
         "daemon_commit": env["SOURCE_SHA"],
         "tested_checkout": env["TESTED_CHECKOUT"],
         "upstream_commit": env["PMEV_REVISION"],

@@ -19,7 +19,7 @@ def manifest(run_number="1", *, pull_request=True):
     upstream = "c" * 40
     suffix = f"{upstream}-r99-2"
     return {
-        "schema_version": 1, "platform": "linux/amd64",
+        "schema_version": 1, "source": "ci-only", "platform": "linux/amd64",
         "daemon_commit": "a" * 40, "tested_checkout": ("b" if pull_request else "a") * 40,
         "upstream_commit": upstream, "run_id": "99", "run_number": str(run_number), "run_attempt": "2",
         "runtime_digest": "d" * 64, "compatibility_digest": "e" * 64, "archive_sha256": "f" * 64,
@@ -207,10 +207,17 @@ class RehearsalTests(unittest.TestCase):
 
     def test_an_unexpected_failure_is_never_mistaken_for_a_verified_rollback(self):
         old, failed, new = self.releases()
-        for case in ("good", "preflight", "not ready", "wrong network", "recovery failed"):
+        for case in ("good", "preflight", "not ready", "wrong network", "recovery failed",
+                     "false positive", "unrelated failure"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as folder:
                 state = Path(folder)
                 stack, stage = Mock(), Mock()
+                failure = RuntimeError("PMEV container unhealthy")
+                if case == "false positive":
+                    failure = None
+                elif case == "unrelated failure":
+                    failure = RuntimeError("another failure")
+                stack.verify.side_effect = [None, None, None, failure, None, None, None]
                 if case == "preflight":
                     stack.preflight.side_effect = RuntimeError()
                 elif case == "not ready":
