@@ -5,8 +5,13 @@ umask 022  # Public test artifacts must be readable by the non-root container us
 here=$(cd "$(dirname "$0")" && pwd)
 src=${PMEV_SOURCE:?set PMEV_SOURCE}
 work=${1:?usage: prepare-test.sh ABSOLUTE_NEW_DIRECTORY}
+revision=$(python3 -B "$here/pin.py")
+if [[ ${PMEV_REVISION-$revision} != "$revision" ]]; then
+    echo "PMEV_REVISION disagrees with pmev/edge.sha" >&2
+    exit 1
+fi
 mkdir "$work"
-git -C "$src" archive 97289e40be681a65684522691770319feed0cd66 | tar -xC "$work"
+git -C "$src" archive --format=tar "$revision" | tar -xC "$work"
 cd "$work"
 mkdir fixture lean crates/pmev-server/examples
 cp "$here/fixture.rs" crates/pmev-server/examples/

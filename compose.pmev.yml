@@ -1,7 +1,7 @@
 # Staging only. Uncomment include in compose.yml after provisioning the inputs.
 services:
   pmev-server:
-    image: proofmesh-daemon:pmev-server-97289e40be681a65684522691770319feed0cd66
+    image: ${PMEV_SERVER_IMAGE:?PMEV_SERVER_IMAGE is required}
     pull_policy: never
     restart: unless-stopped
     command: ["server"]
@@ -57,7 +57,7 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=1g
 
   pmev-shadow:
-    image: proofmesh-daemon:pmev-server-97289e40be681a65684522691770319feed0cd66
+    image: ${PMEV_SERVER_IMAGE:?PMEV_SERVER_IMAGE is required}
     pull_policy: never
     restart: unless-stopped
     depends_on:
@@ -104,12 +104,9 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
 
   operator-local:
-    image: proofmesh-local/pmev-worker:97289e40be681a65684522691770319feed0cd66
+    image: ${PMEV_WORKER_IMAGE:?PMEV_WORKER_IMAGE is required}
     pull_policy: never
     platform: linux/amd64
-    build:
-      context: https://github.com/ProofMesh-org/ProofMesh-Edge-Verifier.git#97289e40be681a65684522691770319feed0cd66
-      dockerfile: deploy/docker/Dockerfile
     network_mode: service:pmev-server
     depends_on:
       pmev-server:

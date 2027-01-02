@@ -5,7 +5,7 @@ name: Daemon CI
 
 on:
   push:
-    branches: [main, dev]
+    branches: [main, dev, feat/pmev-docker-staging-0102]
   pull_request:
 
 permissions:
@@ -69,6 +69,7 @@ jobs:
           test "$(find "$state" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)" = host.token
 
   image:
+    if: github.ref != 'refs/heads/feat/pmev-docker-staging-0102'
     needs: [compose, bootstrap]
     name: stack (${{ matrix.arch }})
     strategy:
@@ -255,23 +256,67 @@ jobs:
   pmev:
     name: PMEV Docker
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 50
+    outputs:
+      release: ${{ steps.release.outputs.eligible }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: daemon
+          fetch-depth: 0
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Identify a PMEV release change on dev
+        if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && !github.event.deleted
+        id: release
+        working-directory: daemon
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$BEFORE" =~ ^[0-9a-f]{40}$ ]] && git merge-base --is-ancestor "$BEFORE" HEAD; then
+            changes=$(git diff --name-only "$BEFORE" HEAD -- \
+              pmev/edge.sha pmev/build-image.sh pmev/Dockerfile pmev/entrypoint.sh 'compose.pmev*.yml')
+            if [[ -n "$changes" ]]; then echo 'eligible=true' >> "$GITHUB_OUTPUT"; fi
+          fi
+      - name: Check the Daemon checkout and read the pinned Edge revision
+        id: pmev_pin
+        working-directory: daemon
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          revision="$(python3 -B pmev/pin.py)"
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          echo "PMEV_SOURCE=$GITHUB_WORKSPACE/upstream" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ProofMesh-org/ProofMesh-Edge-Verifier
-          ref: 97289e40be681a65684522691770319feed0cd66
+          ref: ${{ steps.pmev_pin.outputs.revision }}
           path: upstream
+          fetch-depth: 0
           persist-credentials: false
-      - name: Build and exercise isolated L1
+      - name: Verify Edge dev ancestry and build both PMEV images
         working-directory: daemon
+        shell: bash
+        env:
+          PMEV_REVISION: ${{ steps.pmev_pin.outputs.revision }}
         run: |
-          export PMEV_SOURCE="$GITHUB_WORKSPACE/upstream"
+          set -euo pipefail
+          test "$(git -C "$PMEV_SOURCE" rev-parse HEAD)" = "$PMEV_REVISION"
+          git -C "$PMEV_SOURCE" merge-base --is-ancestor "$PMEV_REVISION" refs/remotes/origin/dev
+          # Export the verified revision, both tags and image IDs via GITHUB_ENV.
           bash pmev/build-image.sh "$PMEV_SOURCE"
+      - name: Exercise the built images on isolated L1
+        working-directory: daemon
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${PMEV_REVISION:?}" "${PMEV_SERVER_IMAGE:?}" "${PMEV_WORKER_IMAGE:?}"
+          : "${PMEV_SERVER_ID:?}" "${PMEV_WORKER_ID:?}"
           bash pmev/prepare-test.sh "$RUNNER_TEMP/sample"
           # Ephemeral runner only. Use the pinned upstream sandbox policy.
           sudo apparmor_parser -r "$PMEV_SOURCE/deploy/docker/pmev-worker.apparmor"
@@ -281,53 +326,52 @@ jobs:
         working-directory: daemon
         env:
           SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          PMEV_REVISION: 97289e40be681a65684522691770319feed0cd66
-          PMEV_SERVER_IMAGE: proofmesh-daemon:pmev-server-97289e40be681a65684522691770319feed0cd66
-          PMEV_WORKER_IMAGE: proofmesh-local/pmev-worker:97289e40be681a65684522691770319feed0cd66
         run: |
           set -euo pipefail
+          stage="$(mktemp -d "$RUNNER_TEMP/pmev-pack.XXXXXXXX")"
           artifact_dir="$RUNNER_TEMP/pmev-image-artifact"
-          mkdir -p -- "$artifact_dir"
+          test ! -e "$artifact_dir"
+          TESTED_CHECKOUT="$(git rev-parse HEAD)"
+          export TESTED_CHECKOUT
+          test "$TESTED_CHECKOUT" = "$GITHUB_SHA"
+          test "$(git -C "$PMEV_SOURCE" rev-parse HEAD)" = "$PMEV_REVISION"
 
-          daemon_commit="$(git rev-parse HEAD)"
-          server_id="$(docker image inspect --format '{{.Id}}' "$PMEV_SERVER_IMAGE")"
-          worker_id="$(docker image inspect --format '{{.Id}}' "$PMEV_WORKER_IMAGE")"
-          [[ "$daemon_commit" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$server_id" =~ ^sha256:[0-9a-f]{64}$ ]]
-          [[ "$worker_id" =~ ^sha256:[0-9a-f]{64}$ ]]
-          [[ "$server_id" != "$worker_id" ]]
+          git diff --quiet HEAD -- compose.pmev*.yml pmev/edge.sha
+          git -C "$PMEV_SOURCE" diff --quiet HEAD -- deploy/docker crates/pmev-store/src crates/pmev-server/src/shadow
+          # The compatibility digest scans all store sources, including nested files.
+          extra="$(git -C "$PMEV_SOURCE" ls-files --others -- crates/pmev-store/src)"
+          test -z "$extra"
 
-          docker save "$PMEV_SERVER_IMAGE" "$PMEV_WORKER_IMAGE" | gzip -1 > "$artifact_dir/pmev-images.tar.gz"
-          jq -n \
-            --arg daemon_commit "$SOURCE_SHA" --arg checkout "$daemon_commit" \
-            --arg upstream_commit "$PMEV_REVISION" \
-            --arg platform linux/amd64 \
-            --arg server_image "$PMEV_SERVER_IMAGE" \
-            --arg server_image_id "$server_id" \
-            --arg worker_image "$PMEV_WORKER_IMAGE" \
-            --arg worker_image_id "$worker_id" \
-            '{daemon_commit:$daemon_commit,tested_checkout:$checkout,upstream_commit:$upstream_commit,platform:$platform,images:[{tag:$server_image,id:$server_image_id},{tag:$worker_image,id:$worker_image_id}]}' \
-            > "$artifact_dir/manifest.json"
+          check_image() {
+            docker image inspect "$1" | jq -e --arg id "$2" --arg rev "$PMEV_REVISION" '
+              length == 1 and (.[0] | .Id == $id and .Os == "linux" and
+                .Architecture == "amd64" and .Config.Labels["org.opencontainers.image.revision"] == $rev)
+            ' >/dev/null
+          }
+          check_image "$PMEV_SERVER_IMAGE" "$PMEV_SERVER_ID"
+          check_image "$PMEV_WORKER_IMAGE" "$PMEV_WORKER_ID"
+          docker save "$PMEV_SERVER_IMAGE" "$PMEV_WORKER_IMAGE" | gzip -1 > "$stage/pmev-images.tar.gz"
+          python3 -B -m pmev.staging.package create "$stage"
 
           docker image rm "$PMEV_SERVER_IMAGE" "$PMEV_WORKER_IMAGE"
           for image in "$PMEV_SERVER_IMAGE" "$PMEV_WORKER_IMAGE"; do
-            if docker image inspect "$image" >/dev/null 2>&1; then
-              echo "Test image tag still exists after removal: $image" >&2
-              exit 1
-            fi
+            remaining="$(docker image ls -q "$image")"
+            test -z "$remaining"
           done
-
-          gzip -dc "$artifact_dir/pmev-images.tar.gz" | docker load
-          test "$(docker image inspect --format '{{.Id}}' "$PMEV_SERVER_IMAGE")" = "$server_id"
-          test "$(docker image inspect --format '{{.Id}}' "$PMEV_WORKER_IMAGE")" = "$worker_id"
-
-          (
-            cd "$artifact_dir"
-            sha256sum pmev-images.tar.gz manifest.json | tee SHA256SUMS
-            cat manifest.json
-            sha256sum --check SHA256SUMS
-          )
+          docker load -i "$stage/pmev-images.tar.gz"
+          check_image "$PMEV_SERVER_IMAGE" "$PMEV_SERVER_ID"
+          check_image "$PMEV_WORKER_IMAGE" "$PMEV_WORKER_ID"
+          cat "$stage/SHA256SUMS"
+          mv -T -- "$stage" "$artifact_dir"
+      - name: Rehearse isolated PMEV rollback and upgrade
+        shell: bash
+        working-directory: daemon
+        run: |
+          set -euo pipefail
+          PYTHONPATH=. python3 -B tests/pmev_rehearse.py "$RUNNER_TEMP/sample" "$RUNNER_TEMP/pmev-image-artifact"
+          python3 -B -m pmev.staging.package verify "$RUNNER_TEMP/pmev-image-artifact"
       - name: Upload PMEV Docker image artifact
+        id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pmev-docker-images-${{ github.run_id }}-${{ github.run_attempt }}

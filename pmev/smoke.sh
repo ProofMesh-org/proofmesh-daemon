@@ -3,6 +3,22 @@
 set -euo pipefail
 umask 022  # Synthetic credentials only.
 cd "$(dirname "$0")/.."
+# Compare with the IDs recorded immediately after the one build.
+[[ ${PMEV_SERVER_ID:?} =~ ^sha256:[a-f0-9]{64}$ && ${PMEV_WORKER_ID:?} =~ ^sha256:[a-f0-9]{64}$ ]]
+[[ "$PMEV_SERVER_ID" != "$PMEV_WORKER_ID" ]]
+test "$(docker image inspect -f '{{.Id}}' "${PMEV_SERVER_IMAGE:?}")" = "$PMEV_SERVER_ID"
+test "$(docker image inspect -f '{{.Id}}' "${PMEV_WORKER_IMAGE:?}")" = "$PMEV_WORKER_ID"
+
+check_image() {
+    local container=$1 expected=$2 actual
+    [[ "$container" =~ ^[a-f0-9]{12,64}$ ]]
+    actual=$(docker container inspect -f '{{.Image}}' "$container")
+    if [[ "$actual" != "$expected" ]]; then
+        echo "Unexpected image on $container (got $actual, expected $expected)" >&2
+        exit 1
+    fi
+}
+
 sample=$(realpath "${1:?expected a new prepared fixture}")
 export PMEV_DIR="$sample/run"
 mkdir "$PMEV_DIR" "$PMEV_DIR/operator"
@@ -65,15 +81,31 @@ services:
     command: ["verify"]
 YAML
 dc=(docker compose --env-file /dev/null -p "pmev-test-$$" -f "$sample/compose.yml" -f "$sample/offline.yml")
-trap '"${dc[@]}" logs --no-color; "${dc[@]}" down -v' EXIT
-"${dc[@]}" up -d --wait --wait-timeout 180 pmev-server primary listener pmev-shadow
-for attempt in {1..90}; do
+pending_worker=
+cleanup() {
+    if [[ "$pending_worker" =~ ^[a-f0-9]{12,64}$ ]]; then
+        docker rm -fv "$pending_worker" || true
+    fi
+    "${dc[@]}" logs --no-color || true
+    "${dc[@]}" down -v
+}
+trap cleanup EXIT
+# Only the pinned Python and Nginx fixtures may be pulled. Verify uses primary's image.
+"${dc[@]}" pull primary listener
+"${dc[@]}" up -d --no-build --pull never --wait --wait-timeout 180 pmev-server primary listener pmev-shadow
+server_id=$("${dc[@]}" ps -q pmev-server)
+shadow_id=$("${dc[@]}" ps -q pmev-shadow)
+check_image "$server_id" "$PMEV_SERVER_ID"
+check_image "$shadow_id" "$PMEV_SERVER_ID"
+for _ in {1..90}; do
     if "${dc[@]}" logs --no-color pmev-server 2>&1 | grep -F "no central review;"; then exit 1; fi
     "${dc[@]}" logs --no-color pmev-server 2>&1 | grep -F "central review is ready" && break
     sleep 2
 done
 "${dc[@]}" logs --no-color pmev-server 2>&1 | grep -F "central review is ready"
 # Check an actual exported theorem with the mounted official replay binary.
+# Expand the paths inside the server container.
+# shellcheck disable=SC2016
 "${dc[@]}" exec -T -u 1000:1000 pmev-server sh -ec '
     cd /etc/pmev/config
     PATH=$PWD/lean/bin:$PATH LEAN_PATH=$PWD/lean/lib/lean LEAN_ABORT_ON_PANIC=1 exec ./kproof-replay/kproof-replay Init
@@ -86,15 +118,27 @@ status=$("${dc[@]}" exec -T pmev-shadow curl -sS --cacert /etc/pmev/old-l1-ca.pe
     -o /dev/null -w '%{http_code}' -X POST "$url/v1/status")
 echo "Private L1 without authorization: $status"
 test "$status" = 401
-image=$(docker inspect -f '{{.Image}}' "$("${dc[@]}" ps -q pmev-server)")
-status=$(docker run --rm --network "pmev-test-$$_pmev-l1" --entrypoint curl \
-    -v "$PMEV_DIR/old-l1-ca.pem:/ca.pem:ro" "$image" -sS --cacert /ca.pem \
+status=$(docker run --rm --pull never --network "pmev-test-$$_pmev-l1" --entrypoint curl \
+    -v "$PMEV_DIR/old-l1-ca.pem:/ca.pem:ro" "$PMEV_SERVER_ID" -sS --cacert /ca.pem \
     -o /dev/null -w '%{http_code}' "$url/healthz")
 echo "Private L1 from another bridge address: $status"
 test "$status" = 403
-"${dc[@]}" run --rm --no-deps verify
-"${dc[@]}" build operator-local
-"${dc[@]}" run --rm --no-deps operator-local
+"${dc[@]}" run --rm --pull never --no-deps verify
+
+# Keep each one-shot worker until its actual image and exit code have been read.
+run_worker() {
+    local log=$1 seconds=$2
+    shift 2
+    pending_worker=$("$@" run -d --pull never --no-deps operator-local)
+    check_image "$pending_worker" "$PMEV_WORKER_ID"
+    worker_status=$(timeout "$seconds" docker wait "$pending_worker")
+    docker logs "$pending_worker" > "$log" 2>&1
+    docker rm -v "$pending_worker" >/dev/null
+    pending_worker=
+}
+run_worker "$sample/benchmark" 300 "${dc[@]}"
+cat "$sample/benchmark"
+test "$worker_status" = 0
 
 # Capture live process RSS separately from aggregate cgroup usage and file cache.
 measure() {
@@ -110,8 +154,8 @@ measure() {
         grep -qx "oom_kill 0" memory.events
     ' sh "$((mib*1024*1024))"
 }
-measure "$("${dc[@]}" ps -q pmev-server)" 2048
-measure "$("${dc[@]}" ps -q pmev-shadow)" 256
+measure "$server_id" 2048
+measure "$shadow_id" 256
 "${dc[@]}" stop primary listener pmev-shadow pmev-server
 
 # Exercise the real start gate separately, with no network or live credentials.
@@ -125,11 +169,13 @@ services:
 YAML
 worker=(docker compose --env-file /dev/null -p "pmev-test-$$" -f compose.pmev.yml -f "$sample/worker.yml")
 export TEST_RAM=1024m
-if timeout 45 "${worker[@]}" run --rm --no-deps operator-local >"$sample/refusal" 2>&1; then exit 1; fi
+run_worker "$sample/refusal" 45 "${worker[@]}"
+test "$worker_status" -ne 0
 grep -F 'need at least 7168 MiB' "$sample/refusal"
 export TEST_RAM=7168m
-"${worker[@]}" up -d --no-build --no-deps operator-local
+"${worker[@]}" up -d --no-build --pull never --no-deps operator-local
 id=$("${worker[@]}" ps -q operator-local)
+check_image "$id" "$PMEV_WORKER_ID"
 sleep 8
 docker logs "$id" 2>&1 | grep -F 'low-memory T1: 7168 MiB'
 measure "$id" 7168
